@@ -147,6 +147,7 @@ import { StepService } from './step-service';
 import { stripPromptImagePlaceholders } from '@shared/prompt-image-placeholders';
 import { TaskStepRepository } from '../database/repositories/task-steps';
 import { validateProjectFeatureMapDraft } from './project-feature-map-generation-service';
+import { CoalescedCommandOutput } from './coalesced-command-output';
 
 /** In-memory store for queued prompt parts, keyed by QueuedPrompt.id.
  *  Keeps full PromptPart[] (with image base64) out of the QueuedPrompt.content
@@ -864,9 +865,11 @@ export async function resolvePermissionRulesForStep({
   ];
 }
 
+type StopReason = 'user' | 'shutdown' | 'restart';
+
 class AgentService {
   private sessions: Map<string, ActiveSession> = new Map(); // key is stepId
-  private stepStopPromises = new Map<string, Promise<void>>();
+  private stepStopPromises = new Map<string, Promise<boolean>>();
   private backendRunCompletions = new Map<
     string,
     { owner: symbol; promise: Promise<void> }
@@ -2147,6 +2150,21 @@ class AgentService {
     let jcMcpRegistrationId: string | null = null;
     let runHandle: AgentRunHandle | null = null;
     let resourceMonitorOwner: symbol | undefined;
+    const committedCommandOutputLengths = new Map<string, number>();
+    const commandOutputBatches = new CoalescedCommandOutput({
+      delayMs: 1000,
+      onBatch: async (entryId, content) => {
+        await AgentMessageRepository.appendCommandOutput({ entryId, content });
+        const offset = committedCommandOutputLengths.get(entryId) ?? 0;
+        committedCommandOutputLengths.set(entryId, offset + content.length);
+        this.emitEvent(taskId, stepId, {
+          type: 'command-output-delta', entryId, delta: content, offset,
+        });
+      },
+      onError: (error) => {
+        dbg.agent('Failed to append streaming command output: %O', error);
+      },
+    });
     try {
       let mcpServers: AgentBackendConfig['mcpServers'];
       const questionBridge = await this.jcMcpBridgeService.registerStep({
@@ -2286,9 +2304,25 @@ class AgentService {
           break;
         }
 
-        await this.processEvent(stepId, session, event, runHandle);
+        // The terminal status can trigger a history reload immediately. Save
+        // the last streamed command snapshot before publishing that status.
+        if (event.type === 'complete' || event.type === 'error') {
+          await commandOutputBatches.flush();
+        }
+        await this.processEvent(
+          stepId,
+          session,
+          event,
+          runHandle,
+          commandOutputBatches,
+        );
       }
     } finally {
+      try {
+        await commandOutputBatches.drain();
+      } catch (error) {
+        dbg.agent('Command output remained unsaved after retry: %O', error);
+      }
       // An interrupted turn still changed files, and no `result` event will
       // arrive to report them. Emits nothing when the turn ended normally,
       // because the `result` handler already consumed the diff.
@@ -2610,7 +2644,8 @@ class AgentService {
     stepId: string,
     session: ActiveSession,
     event: AgentEvent,
-    runHandle: AgentRunHandle | null = null,
+    runHandle: AgentRunHandle | null,
+    commandOutputBatches: CoalescedCommandOutput,
   ): Promise<void> {
     const { taskId } = session;
 
@@ -2621,6 +2656,7 @@ class AgentService {
     if (
       event.type === 'entry' ||
       event.type === 'entry-update' ||
+      event.type === 'command-output-delta' ||
       event.type === 'tool-result' ||
       event.type === 'permission-request' ||
       event.type === 'question'
@@ -2678,18 +2714,57 @@ class AgentService {
       }
 
       case 'entry-update': {
-        try {
-          await AgentMessageRepository.updateEntry({
-            taskId,
-            entry: event.entry,
-          });
-        } catch (error) {
-          dbg.agent('Failed to update entry: %O', error);
+        if (
+          session.backendType === 'codex' &&
+          event.entry.type === 'tool-use' &&
+          event.entry.name === 'bash'
+        ) {
+          await commandOutputBatches.flush();
+          try {
+            const entry = await AgentMessageRepository.finalizeCommandOutput({
+              taskId,
+              entry: event.entry,
+            });
+            if (entry.type === 'tool-use' && (entry.result as { content?: string } | undefined)?.content) {
+              commandOutputBatches.discard(event.entry.id);
+            }
+            this.emitEvent(taskId, stepId, { type: 'entry-update', entry });
+          } catch (error) {
+            dbg.agent('Failed to finalize command output, retrying: %O', error);
+            try {
+              const entry = await AgentMessageRepository.finalizeCommandOutput({
+                taskId,
+                entry: event.entry,
+              });
+              if (entry.type === 'tool-use' && (entry.result as { content?: string } | undefined)?.content) {
+                commandOutputBatches.discard(event.entry.id);
+              }
+              this.emitEvent(taskId, stepId, { type: 'entry-update', entry });
+            } catch (retryError) {
+              dbg.agent('Failed to finalize command output after retry: %O', retryError);
+              this.emitEvent(taskId, stepId, { type: 'entry-update', entry: event.entry });
+            }
+          }
+          break;
+        } else {
+          try {
+            await AgentMessageRepository.updateEntry({
+              taskId,
+              entry: event.entry,
+            });
+          } catch (error) {
+            dbg.agent('Failed to update entry: %O', error);
+          }
         }
         this.emitEvent(taskId, stepId, {
           type: 'entry-update',
           entry: event.entry,
         });
+        break;
+      }
+
+      case 'command-output-delta': {
+        commandOutputBatches.schedule(event.entryId, event.delta);
         break;
       }
 
@@ -2718,7 +2793,10 @@ class AgentService {
       case 'result-update': {
         const result = event.result;
         if (result.usage || result.cost) {
-          const sourceId = `agent-result-update:${session.sdkSessionId ?? session.runHandle?.runId ?? stepId}`;
+          const runId = session.sdkSessionId ?? session.runHandle?.runId ?? stepId;
+          const sourceId = event.turnId
+            ? `agent-result-update:${runId}:${event.turnId}`
+            : `agent-result-update:${runId}`;
           this.enqueueResultUpdateUsage(sourceId, {
             context: {
               feature: session.usageFeature,
@@ -3362,10 +3440,45 @@ class AgentService {
     }
   }
 
+  /**
+   * Restart the step's agent session while keeping its conversation context.
+   *
+   * Kills the live backend process (if any) but keeps the persisted SDK
+   * session id, so the next message spawns a fresh process that resumes the
+   * same conversation — re-reading MCP servers, skills and settings.
+   * When nothing is live there is nothing to kill: the next message already
+   * starts a fresh process.
+   *
+   * A step whose turn already finished (process kept alive by background work)
+   * keeps its terminal status — only the lingering process is killed.
+   */
+  async restartSession(
+    stepId: string,
+  ): Promise<{ stoppedLiveProcess: boolean }> {
+    const isLive = this.isRunningOrStarting(stepId);
+    dbg.agentSession(
+      'Restart session requested for step %s (live process: %s)',
+      stepId,
+      isLive,
+    );
+    const stoppedLiveProcess = isLive
+      ? await this.stopStep(stepId, { reason: 'restart' })
+      : false;
+    return { stoppedLiveProcess };
+  }
+
   async stop(
     stepId: string,
-    options: { reason?: 'user' | 'shutdown' } = {},
+    options: { reason?: StopReason } = {},
   ): Promise<void> {
+    await this.stopStep(stepId, options);
+  }
+
+  /** Resolves `true` when a live session was actually stopped. */
+  private async stopStep(
+    stepId: string,
+    options: { reason?: StopReason },
+  ): Promise<boolean> {
     const existingStop = this.stepStopPromises.get(stepId);
     if (existingStop) {
       const backendRun = this.backendRunCompletions.get(stepId);
@@ -3373,10 +3486,9 @@ class AgentService {
         backendRun &&
         this.backendRunContext.getStore() === backendRun.owner
       ) {
-        return;
+        return false;
       }
-      await existingStop;
-      return;
+      return existingStop;
     }
 
     const stopPromise = this.performStop(stepId, options).finally(() => {
@@ -3385,13 +3497,13 @@ class AgentService {
       }
     });
     this.stepStopPromises.set(stepId, stopPromise);
-    await stopPromise;
+    return stopPromise;
   }
 
   private async performStop(
     stepId: string,
-    options: { reason?: 'user' | 'shutdown' },
-  ): Promise<void> {
+    options: { reason?: StopReason },
+  ): Promise<boolean> {
     dbg.agentSession('Stopping step %s', stepId);
 
     let session = this.sessions.get(stepId);
@@ -3404,10 +3516,21 @@ class AgentService {
     if (!session) {
       await this.waitForBackendRun(stepId, backendRun);
       dbg.agentSession('No session found for step %s, nothing to stop', stepId);
-      return;
+      return false;
+    }
+
+    if (options?.reason !== 'restart' && session.runHandle?.cancelBackgroundWork) {
+      await session.runHandle.cancelBackgroundWork();
     }
 
     session.stopRequested = true;
+
+    // Restarting a step whose turn already finished (the process only lingers
+    // for background work) must not rewrite its terminal status.
+    const isRestart = options.reason === 'restart';
+    const keepTerminalStatus =
+      isRestart &&
+      (await TaskStepRepository.findById(stepId))?.status !== 'running';
 
     const { taskId } = session;
 
@@ -3443,22 +3566,33 @@ class AgentService {
         date: new Date().toISOString(),
         isSynthetic: true,
         type: 'result',
-        value: 'Task interrupted by user',
-        isError: true,
+        value: isRestart
+          ? 'Session restarted by user. The next message starts a fresh agent process (MCP servers reconnect) and keeps the conversation context.'
+          : 'Task interrupted by user',
+        isError: !isRestart,
       });
     }
 
-    await StepService.interruptStep(stepId);
-    this.emitEvent(taskId, stepId, {
-      type: 'status',
-      status: 'interrupted',
-      error:
-        options.reason === 'shutdown'
-          ? 'Stopped by app shutdown'
-          : 'Stopped by user',
-    });
+    if (!keepTerminalStatus) {
+      await StepService.interruptStep(stepId);
+      this.emitEvent(taskId, stepId, {
+        type: 'status',
+        status: 'interrupted',
+        error:
+          options.reason === 'shutdown'
+            ? 'Stopped by app shutdown'
+            : isRestart
+              ? 'Session restarted'
+              : 'Stopped by user',
+      });
+    }
     this.deleteSession(stepId, session);
-    dbg.agentSession('Step %s stopped and session cleaned up', stepId);
+    dbg.agentSession(
+      'Step %s stopped and session cleaned up (kept terminal status: %s)',
+      stepId,
+      keepTerminalStatus,
+    );
+    return true;
   }
 
   stopAll(options: { reason?: 'user' | 'shutdown' } = {}): Promise<void> {
@@ -3852,6 +3986,15 @@ class AgentService {
         if (continued) {
           completeRegistration();
           return continued;
+        }
+        if (
+          this.sessions.get(stepId) === activeSession &&
+          activeSession?.backendType === 'codex' &&
+          activeSession.backgroundTasks.length > 0
+        ) {
+          throw new Error(
+            'Codex could not accept this follow-up while background jobs are running. The current run and queued prompts are still active.',
+          );
         }
         await this.stop(stepId);
       }

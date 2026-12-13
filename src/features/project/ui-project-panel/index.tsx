@@ -9,6 +9,10 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { getEditorLabel, useEditorSetting } from '@/hooks/use-settings';
+import {
+  isMobilePreviewProjectEnabled,
+  type ProjectGitLogFilter,
+} from '@shared/types';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { Button } from '@/common/ui/button';
@@ -35,10 +39,12 @@ import { CommitPanel } from './commit-panel';
 import { defaultFocusedRef } from './utils-commit-refs';
 import { getProjectRootRunId } from '@shared/run-command-types';
 import { groupCommitRefs } from './utils-commit-refs';
-import type { ProjectGitLogFilter } from '@shared/types';
+import { MobileDevPane } from '@/features/task/ui-task-panel/mobile-dev-pane';
 import { ProjectLogoBackground } from '@/features/project/ui-project-logo';
 import { ProjectTerminal } from '@/features/project/ui-project-terminal';
 import { RunButton } from '@/features/agent/ui-run-button';
+import { useProjectPane } from '@/stores/navigation';
+import { setMobileDevPaneSelectedLogTab } from '@/stores/mobile-dev-pane';
 import { SyncBar } from './sync-bar';
 import { TasksRail } from './tasks-rail';
 import { useCommands } from '@/common/hooks/use-commands';
@@ -329,7 +335,8 @@ export function ProjectPanel({
 
   const [query, setQuery] = useState('');
   const [selectedBranches, setSelectedBranches] = useState<string[]>([]);
-  const [selectedHash, setSelectedHash] = useState<string | null>(null);
+  const { pane, setPane } = useProjectPane(projectId);
+  const selectedHash = typeof pane === 'object' ? pane?.hash ?? null : null;
   /** Explicit branch pick from the row's ref menu; see `focusedRef` below. */
   const [refOverride, setRefOverride] = useState<string | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -339,11 +346,17 @@ export function ProjectPanel({
   // project — the same one the running-commands overlay uses for favorites, so
   // a command started here shows up there (and vice versa) rather than twice.
   const runTaskId = getProjectRootRunId(projectId);
-  const [isLogsPaneOpen, setIsLogsPaneOpen] = useState(false);
+  const logsPane = pane === 'commandLogs' || pane === 'mobileDev' ? pane : null;
+  const mobileDevEnabled = isMobilePreviewProjectEnabled(
+    project?.mobilePreviewConfig,
+  );
+  const visibleLogsPane =
+    logsPane === 'mobileDev' && !mobileDevEnabled ? null : logsPane;
+  const preferredLogsPane = mobileDevEnabled ? 'mobileDev' : 'commandLogs';
   const [selectedCommandId, setSelectedCommandId] = useState<string | null>(
     null,
   );
-  const [isTerminalOpen, setIsTerminalOpen] = useState(false);
+  const isTerminalOpen = pane === 'terminal';
   const runDropdownRef = useRef<{ toggle: () => void } | null>(null);
   // The run dropdown renders nothing without configured commands, so offering
   // its shortcut would be a command palette entry that silently does nothing.
@@ -360,39 +373,24 @@ export function ProjectPanel({
   });
   // ...and while the pane is open the shortcut is also the way to close it.
   const canToggleLogs =
-    hasConfiguredItems || hasRunCommandLogs || isLogsPaneOpen;
+    mobileDevEnabled ||
+    hasConfiguredItems ||
+    hasRunCommandLogs ||
+    visibleLogsPane !== null;
 
-  // The logs pane, the commit diff, the terminal and the tasks rail all share
+  // The logs panes, the commit diff, the terminal and the tasks rail all share
   // the right column. Opening one closes the others so every action has a
   // visible effect — otherwise ⌘L behind an open commit diff would look like a
   // dead key.
-  const openLogsPane = useCallback(() => {
-    setSelectedHash(null);
-    setIsTerminalOpen(false);
-    setIsLogsPaneOpen(true);
-  }, []);
-  // Clearing the commit only belongs on the opening path: closing the logs
-  // reveals the tasks rail, and discarding a commit the user never saw behind
-  // the pane would be a side effect with nothing to show for it.
-  const toggleLogsPane = useCallback(() => {
-    if (isLogsPaneOpen) {
-      setIsLogsPaneOpen(false);
-      return;
-    }
-    openLogsPane();
-  }, [isLogsPaneOpen, openLogsPane]);
+  const toggleLogsPane = (target: NonNullable<typeof logsPane>) => {
+    setPane(visibleLogsPane === target ? null : target);
+  };
 
   // Unmounting the terminal only detaches the view; the shell keeps running in
   // the main process, so toggling it closed is cheap and loses nothing.
   const toggleTerminal = useCallback(() => {
-    if (isTerminalOpen) {
-      setIsTerminalOpen(false);
-      return;
-    }
-    setSelectedHash(null);
-    setIsLogsPaneOpen(false);
-    setIsTerminalOpen(true);
-  }, [isTerminalOpen]);
+    setPane(isTerminalOpen ? null : 'terminal');
+  }, [isTerminalOpen, setPane]);
 
   // Every keystroke would otherwise run a fresh `git log` over the whole
   // repository; the field itself stays responsive because only the query that
@@ -449,12 +447,12 @@ export function ProjectPanel({
         section: 'Project',
         shortcut: 'cmd+f',
         handler: () => {
-          // The command logs pane binds ⌘F to its own log filter on a bubbling
+          // The logs panes bind ⌘F to their log filter on a bubbling
           // window listener, which this capture-phase dispatcher would otherwise
           // pre-empt. Declining hands the key back to whatever is focused.
           if (
             document.activeElement?.closest(
-              '[data-command-logs-pane], [data-project-terminal]',
+              '[data-command-logs-pane], [data-mobile-dev-pane], [data-project-terminal]',
             )
           ) {
             return false;
@@ -469,16 +467,18 @@ export function ProjectPanel({
       selectedHash !== null && {
         label: 'Close Commit Diff',
         shortcut: 'escape',
-        handler: () => setSelectedHash(null),
+        handler: () => setPane(null),
         hideInCommandPalette: true,
       },
       // Escape closes the pane rather than leaving the project entirely. The
       // three Escape bindings here are mutually exclusive by construction: only
       // one of the right column's occupants is ever on screen.
-      isLogsPaneOpen && {
-        label: 'Close Command Logs',
+      visibleLogsPane !== null && {
+        label:
+          visibleLogsPane === 'mobileDev' ? 'Close Mobile Dev' : 'Close Command Logs',
+        // Static label for scripts/list-shortcuts.mjs: label: 'Close Mobile Dev / Command Logs'
         shortcut: 'escape',
-        handler: () => setIsLogsPaneOpen(false),
+        handler: () => setPane(null),
         hideInCommandPalette: true,
       },
       status?.isGitRepository !== false && {
@@ -503,10 +503,16 @@ export function ProjectPanel({
         handler: () => runDropdownRef.current?.toggle(),
       },
       canToggleLogs && {
-        label: 'Toggle Command Logs',
+        label: mobileDevEnabled ? 'Toggle Mobile Dev' : 'Toggle Command Logs',
+        // Static label for scripts/list-shortcuts.mjs: label: 'Toggle Mobile Dev / Command Logs'
         section: 'Project',
         shortcut: 'cmd+l',
-        handler: toggleLogsPane,
+        handler: () => toggleLogsPane(preferredLogsPane),
+      },
+      mobileDevEnabled && {
+        label: 'Toggle Command Logs',
+        section: 'Project',
+        handler: () => toggleLogsPane('commandLogs'),
       },
       // ⌃` is the conventional terminal toggle and is otherwise unbound in this
       // app. It must not be ⌘-based: the shell needs ⌘-keys to reach the OS
@@ -531,14 +537,14 @@ export function ProjectPanel({
           if (document.activeElement?.closest('[data-project-terminal]')) {
             return false;
           }
-          setIsTerminalOpen(false);
+          setPane(null);
           return true;
         },
         hideInCommandPalette: true,
       },
       backToTaskId !== undefined &&
         selectedHash === null &&
-        !isLogsPaneOpen &&
+        visibleLogsPane === null &&
         !isTerminalOpen && {
           label: 'Back to Task',
           section: 'Project',
@@ -606,11 +612,22 @@ export function ProjectPanel({
             projectId={projectId}
             workingDir={project.path}
             dropdownRef={runDropdownRef}
-            isLogsPaneOpen={isLogsPaneOpen}
-            onToggleLogs={toggleLogsPane}
+            isLogsPaneOpen={visibleLogsPane === preferredLogsPane}
+            onToggleLogs={() => toggleLogsPane(preferredLogsPane)}
+            logsTarget={preferredLogsPane}
             onRunCommand={(runCommandIds) => {
-              setSelectedCommandId(runCommandIds[0] ?? null);
-              openLogsPane();
+              const first = runCommandIds[0];
+              if (mobileDevEnabled) {
+                if (first) {
+                  setMobileDevPaneSelectedLogTab({
+                    taskId: runTaskId,
+                    commandId: first,
+                  });
+                }
+              } else {
+                setSelectedCommandId(first ?? null);
+              }
+              setPane(preferredLogsPane);
             }}
           />
         }
@@ -658,19 +675,15 @@ export function ProjectPanel({
             onFocusRef={({ hash, refKey }) => {
               // Picking a branch on a row that is not open also opens it —
               // otherwise the choice would have nowhere to show itself.
-              setSelectedHash(hash);
+              setPane({ hash });
               setRefOverride(refKey);
-              setIsLogsPaneOpen(false);
-              setIsTerminalOpen(false);
             }}
             onSelectCommit={(commit) => {
               // Clicking the open commit again closes the pane, so the rail can
               // be brought back without reaching for the Close button.
-              setSelectedHash((current) =>
-                current === commit.hash ? null : commit.hash,
+              setPane(
+                selectedHash === commit.hash ? null : { hash: commit.hash },
               );
-              setIsLogsPaneOpen(false);
-              setIsTerminalOpen(false);
             }}
           />
         ) : (
@@ -685,7 +698,7 @@ export function ProjectPanel({
           />
         )}
 
-        {/* One right-hand column, four occupants. The commit history beside it
+        {/* The commit history beside the right-hand column
             is `flex-1` with `flex-basis: 0`, so it carries no shrink weight —
             the wrapper keeps the pane at the width the user dragged it to
             instead of letting it absorb every shortfall. */}
@@ -703,22 +716,31 @@ export function ProjectPanel({
                   otherRefCount: refGroups.length - 1,
                 }
               }
-              onClose={() => setSelectedHash(null)}
+              onClose={() => setPane(null)}
             />
-          ) : isLogsPaneOpen ? (
+          ) : visibleLogsPane === 'mobileDev' ? (
+            <MobileDevPane
+              taskId={runTaskId}
+              taskName={project.name}
+              projectId={projectId}
+              projectPath={project.path}
+              mobilePreviewConfig={project.mobilePreviewConfig}
+              onClose={() => setPane(null)}
+            />
+          ) : visibleLogsPane === 'commandLogs' ? (
             <CommandLogsPane
               taskId={runTaskId}
               projectId={projectId}
               workingDir={project.path}
               selectedCommandId={selectedCommandId}
               onSelectCommand={setSelectedCommandId}
-              onClose={() => setIsLogsPaneOpen(false)}
+              onClose={() => setPane(null)}
             />
           ) : isTerminalOpen ? (
             <ProjectTerminal
               projectId={projectId}
               cwd={project.path}
-              onClose={() => setIsTerminalOpen(false)}
+              onClose={() => setPane(null)}
             />
           ) : (
             <TasksRail projectId={projectId} />

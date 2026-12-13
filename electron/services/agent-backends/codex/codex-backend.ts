@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,18 +12,22 @@ import type {
   AgentSession,
   AgentTaskContext,
   NormalizedPermissionResponse,
+  NormalizedQuestionRequest,
   PromptImagePart,
   PromptPart,
 } from '@shared/agent-backend-types';
-import type { InteractionMode } from '@shared/types';
-import type { NormalizedQuestionRequest } from '@shared/agent-backend-types';
-import type { QuestionResponseMetadata } from '@shared/agent-types';
+import type {
+  AgentBackgroundTask,
+  QuestionResponseMetadata,
+} from '@shared/agent-types';
 import { buildAttachedFilesXml } from '@shared/attached-files';
+import type { InteractionMode } from '@shared/types';
 import type { ResolvedPermissionRule } from '@shared/permission-types';
 
 import {
   codexMcpElicitationContentFromAnswers,
   createCodexNormalizationContext,
+  getCodexTurnUsage,
   normalizeCodexMcpElicitation,
   normalizeCodexNotification,
   normalizeCodexQuestionRequest,
@@ -32,19 +37,245 @@ import {
   flattenScope,
   normalizeToolRequest,
 } from '../../permission-settings-service';
+import { CodexJsonRpcError } from './codex-json-rpc-client';
 import { dbg } from '../../../lib/debug';
 import { getAllowedDirectories } from '../../directory-access';
 import { getOrCreateCodexAppServer } from './codex-app-server';
 import { interleavePromptParts } from '../../prompt-utils';
 
 import type {
+  CodexJsonRpcClient,
   CodexJsonRpcId,
   CodexJsonRpcNotification,
   CodexJsonRpcRequest,
 } from './codex-json-rpc-client';
 import type { CodexNormalizationContext } from './normalize-codex-message-v2';
 
+/** Fallback turn end when Codex went quiet and we have no reason to believe it
+ *  is still working (last `thread/status/changed` was not `active`). */
 const CODEX_IDLE_COMPLETION_TIMEOUT_MS = 60_000;
+/** Fallback turn end while Codex still reports the thread `active`. A long
+ *  silent stretch there is normal (model thinking / server-side queueing), so
+ *  this only guards against an app-server that died without saying so. */
+const CODEX_ACTIVE_STALL_TIMEOUT_MS = 15 * 60_000;
+const CODEX_THREAD_RELEASE_DELAY_MS = 60_000;
+const CODEX_BACKGROUND_TASK_POLL_MS = 3_000;
+const CODEX_MAX_RELEASE_RETRY_MS = 5 * 60_000;
+/** How often to look a requesting thread up in the spawn tree before deciding
+ *  it belongs to another session. */
+const CODEX_CHILD_LOOKUP_ATTEMPTS = 3;
+const CODEX_CHILD_LOOKUP_RETRY_MS = 500;
+
+type CodexBackgroundTask = AgentBackgroundTask &
+  (
+    | { taskType: 'command'; threadId: string; processId: string }
+    | { taskType: 'subagent'; threadId: string }
+  );
+
+type PendingThreadRelease = {
+  timer: ReturnType<typeof setTimeout>;
+  unsubscribe?: Promise<unknown>;
+};
+
+const pendingThreadReleases = new WeakMap<
+  CodexJsonRpcClient,
+  Map<string, PendingThreadRelease>
+>();
+
+async function listBackgroundTerminals(
+  client: CodexJsonRpcClient,
+  threadId: string,
+  tasks: Map<string, CodexBackgroundTask>,
+): Promise<void> {
+  let cursor: string | null = null;
+  do {
+    const result = record(
+      await client.request('thread/backgroundTerminals/list', {
+        threadId,
+        cursor,
+      }),
+    );
+    if (!Array.isArray(result?.data)) {
+      throw new Error('Codex did not return a background terminal list');
+    }
+    for (const terminal of result.data) {
+      const { processId, command } = record(terminal) ?? {};
+      if (typeof processId !== 'string') continue;
+      const taskId = `${threadId}:${processId}`;
+      tasks.set(taskId, {
+        taskId,
+        threadId,
+        processId,
+        description: stringOrNull(command) ?? undefined,
+        taskType: 'command',
+      });
+    }
+    cursor = stringOrNull(result?.nextCursor);
+  } while (cursor !== null);
+}
+
+async function listBackgroundTasks(
+  client: CodexJsonRpcClient,
+  threadId: string,
+): Promise<{ tasks: Map<string, CodexBackgroundTask>; errors: unknown[] }> {
+  const tasks = new Map<string, CodexBackgroundTask>();
+  const errors: unknown[] = [];
+  const listTerminals = (id: string) =>
+    listBackgroundTerminals(client, id, tasks).catch((error: unknown) => {
+      errors.push(error);
+    });
+  await listTerminals(threadId);
+
+  try {
+    for (const descendant of await listDescendantThreads(client, threadId)) {
+      const { id, name, agentNickname, status } = descendant;
+      const type = record(status)?.type;
+      if (typeof id !== 'string' || type === 'notLoaded') continue;
+      if (type === 'active') {
+        tasks.set(id, {
+          taskId: id,
+          threadId: id,
+          description:
+            stringOrNull(name) ?? stringOrNull(agentNickname) ?? undefined,
+          taskType: 'subagent',
+        });
+      }
+      await listTerminals(id);
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  return { tasks, errors };
+}
+
+/** Every sub-agent thread spawned (directly or transitively) by `threadId`. */
+async function listDescendantThreads(
+  client: CodexJsonRpcClient,
+  threadId: string,
+): Promise<Record<string, unknown>[]> {
+  const descendants: Record<string, unknown>[] = [];
+  let cursor: string | null = null;
+  do {
+    const result = record(
+      await client.request('thread/list', {
+        ancestorThreadId: threadId,
+        sourceKinds: [
+          'subAgent',
+          'subAgentReview',
+          'subAgentCompact',
+          'subAgentThreadSpawn',
+          'subAgentOther',
+        ],
+        useStateDbOnly: true,
+        cursor,
+      }),
+    );
+    if (!Array.isArray(result?.data)) {
+      throw new Error('Codex did not return a child thread list');
+    }
+    for (const descendant of result.data) {
+      descendants.push(record(descendant) ?? {});
+    }
+    cursor = stringOrNull(result?.nextCursor);
+  } while (cursor !== null);
+  return descendants;
+}
+
+function isUnsupportedRpc(error: unknown): boolean {
+  return (
+    error instanceof CodexJsonRpcError &&
+    (error.code === -32601 ||
+      /(?:unknown|unsupported) (?:request )?method|method not found/i.test(
+        error.message,
+      ))
+  );
+}
+
+function scheduleThreadRelease(
+  client: CodexJsonRpcClient,
+  threadId: string,
+  delayMs = CODEX_THREAD_RELEASE_DELAY_MS,
+): void {
+  const releases =
+    pendingThreadReleases.get(client) ?? new Map<string, PendingThreadRelease>();
+  pendingThreadReleases.set(client, releases);
+  const existing = releases.get(threadId);
+  if (existing) clearTimeout(existing.timer);
+
+  const release = async () => {
+    try {
+      const thread = record(
+        record(await client.request('thread/read', { threadId }))?.thread,
+      );
+      if (releases.get(threadId) !== pending) return;
+      const status = record(thread?.status)?.type;
+      if (status === 'active') {
+        scheduleThreadRelease(client, threadId);
+        return;
+      }
+      if (status === 'notLoaded') return;
+      if (status !== 'idle' && status !== 'systemError') {
+        throw new Error('Codex did not return a thread status');
+      }
+
+      const { tasks, errors } = await listBackgroundTasks(client, threadId);
+      if (releases.get(threadId) !== pending) return;
+      if (errors.length > 0) throw errors[0];
+      if (tasks.size > 0) {
+        scheduleThreadRelease(client, threadId);
+        return;
+      }
+
+      pending.unsubscribe = client.request('thread/unsubscribe', { threadId });
+      await pending.unsubscribe;
+    } catch (error) {
+      dbg.agent(
+        'Failed to release idle Codex thread %s: %s',
+        threadId,
+        errorMessage(error),
+      );
+      if (
+        releases.get(threadId) === pending &&
+        !client.isClosed &&
+        !isUnsupportedRpc(error)
+      ) {
+        scheduleThreadRelease(
+          client,
+          threadId,
+          Math.min(delayMs * 2, CODEX_MAX_RELEASE_RETRY_MS),
+        );
+      }
+    } finally {
+      if (releases.get(threadId) === pending) releases.delete(threadId);
+    }
+  };
+  const pending: PendingThreadRelease = {
+    timer: setTimeout(() => void release(), delayMs),
+  };
+  pending.timer.unref?.();
+  releases.set(threadId, pending);
+}
+
+async function resumeThread(
+  client: CodexJsonRpcClient,
+  params: ReturnType<typeof createCodexThreadConfig> & { threadId: string },
+): Promise<unknown> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      return await client.request('thread/resume', params);
+    } catch (error) {
+      // Codex can be finishing an idle unload between unsubscribe and resume.
+      if (
+        !errorMessage(error).includes('is closing; retry') ||
+        Date.now() >= deadline
+      ) {
+        throw error;
+      }
+      await delay(250);
+    }
+  }
+}
 
 class AsyncEventChannel<T> {
   private queue: T[] = [];
@@ -98,6 +329,14 @@ type CodexSessionState = {
   sessionId: string;
   threadId: string | null;
   turnId: string | null;
+  startingTurn?: Promise<unknown>;
+  client: CodexJsonRpcClient | null;
+  turnOptions?: {
+    model?: string;
+    collaborationMode: Awaited<ReturnType<typeof createCodexCollaborationMode>>;
+  };
+  cancellingBackgroundWork: boolean;
+  backgroundTasks: Map<string, CodexBackgroundTask>;
   /** Env this session's app-server was pooled under; interrupts must reuse it. */
   env?: Record<string, string>;
   eventChannel: AsyncEventChannel<AgentEvent>;
@@ -105,6 +344,9 @@ type CodexSessionState = {
   messageIndex: number;
   unsubscribe: (() => void) | null;
   unsubscribeRequest: (() => void) | null;
+  /** Dropped when the app-server process dies, so a crash surfaces as an error
+   *  instead of waiting out the stall timeout. */
+  unsubscribeError: (() => void) | null;
   processing: Promise<void>;
   closed: boolean;
   pendingItemIds: Set<string>;
@@ -127,7 +369,22 @@ type CodexSessionState = {
   /** Step-scoped rules, re-appended on every refresh so they survive it. */
   persistedPermissionRules: ResolvedPermissionRule[];
   sawTurnActivity: boolean;
+  /** Sub-agent threads confirmed to descend from this session's thread. Their
+   *  approval/question requests must be answered by this session: dropping
+   *  them leaves the sub-agent blocked forever, which keeps it `active` and
+   *  defers this session's turn completion indefinitely. */
+  childThreadIds: Set<string>;
+  /** Memoized "is this thread one of my sub-agents?" lookups, by thread id. */
+  childThreadLookups: Map<string, Promise<boolean>>;
+  /** Last status Codex reported for the thread. `true` means Codex considers
+   *  the turn still running, so silence must not be read as "turn finished". */
+  threadActive: boolean;
   idleCompletionTimer: ReturnType<typeof setTimeout> | null;
+  backgroundCompletion: {
+    event: Extract<AgentEvent, { type: 'complete' }>;
+    turnId: string | null;
+    timer?: ReturnType<typeof setTimeout>;
+  } | null;
   rawDeltaRows: Map<
     string,
     {
@@ -191,6 +448,9 @@ export class CodexBackend implements AgentBackend {
       sessionId: sessionKey,
       threadId: null,
       turnId: null,
+      client: null,
+      cancellingBackgroundWork: false,
+      backgroundTasks: new Map(),
       env: config.env,
       eventChannel: new AsyncEventChannel<AgentEvent>(),
       normalizationCtx: createCodexNormalizationContext({
@@ -199,6 +459,7 @@ export class CodexBackend implements AgentBackend {
       messageIndex: this.taskContext.sessionStartIndex,
       unsubscribe: null,
       unsubscribeRequest: null,
+      unsubscribeError: null,
       processing: Promise.resolve(),
       closed: false,
       pendingItemIds: new Set(),
@@ -207,7 +468,11 @@ export class CodexBackend implements AgentBackend {
       permissionRules: [],
       persistedPermissionRules: [],
       sawTurnActivity: false,
+      childThreadIds: new Set(),
+      childThreadLookups: new Map(),
+      threadActive: false,
       idleCompletionTimer: null,
+      backgroundCompletion: null,
       rawDeltaRows: new Map(),
       pendingApprovals: new Map(),
       pendingQuestions: new Map(),
@@ -219,12 +484,11 @@ export class CodexBackend implements AgentBackend {
       ...(config.permissionRules ?? []),
       ...session.persistedPermissionRules,
     ];
-    session.normalizationCtx.model =
-      config.model === 'default' ? undefined : config.model;
     this.sessions.set(sessionKey, session);
 
     try {
       const { client, rootPid } = await getOrCreateCodexAppServer(config.env);
+      session.client = client;
       const threadConfig = createCodexThreadConfig(config);
       dbg.agent(
         'Starting Codex thread mode=%s approvalPolicy=%s sandbox=%s model=%s',
@@ -233,8 +497,17 @@ export class CodexBackend implements AgentBackend {
         threadConfig.sandbox,
         threadConfig.model ?? 'default',
       );
+      if (config.sessionId) {
+        const releases = pendingThreadReleases.get(client);
+        const pending = releases?.get(config.sessionId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          releases?.delete(config.sessionId);
+          await pending.unsubscribe?.catch(() => undefined);
+        }
+      }
       const threadResult = config.sessionId
-        ? await client.request('thread/resume', {
+        ? await resumeThread(client, {
             threadId: config.sessionId,
             ...threadConfig,
           })
@@ -260,21 +533,41 @@ export class CodexBackend implements AgentBackend {
       session.unsubscribeRequest = client.onRequest((request) => {
         void this.handleServerRequest(session, client, request);
       });
+      // The app-server is a separate process. If it dies mid-turn no further
+      // notification ever arrives, so without this the session would sit
+      // silent until the stall timeout and then report a successful empty
+      // turn.
+      session.unsubscribeError = client.onError((error) => {
+        if (session.closed) return;
+        dbg.agent(
+          'Codex transport failed session=%s error=%s',
+          session.sessionId,
+          errorMessage(error),
+        );
+        session.eventChannel.push({
+          type: 'error',
+          error: `Codex stopped responding: ${errorMessage(error)}`,
+        });
+        void this.cleanupSession(session.sessionId, session, {
+          flushRawDeltas: false,
+          releaseThread: false,
+        });
+      });
 
       const collaborationMode = await createCodexCollaborationMode(
         client,
         config,
       );
-      const turnResult = await client.request('turn/start', {
-        threadId: session.threadId,
-        input: partsToCodexInput(parts),
+      const turnModel = collaborationMode.settings.model;
+      session.normalizationCtx.model =
+        turnModel === 'default'
+          ? stringOrNull(record(threadResult)?.model) ?? undefined
+          : turnModel;
+      session.turnOptions = {
         model: config.model === 'default' ? undefined : config.model,
         collaborationMode,
-      });
-      session.turnId = idFromResult(turnResult, 'turn');
-      if (session.turnId === null) {
-        throw new Error('Codex turn/start did not return a turn id');
-      }
+      };
+      await this.startTurn(session, parts);
 
       return {
         sessionId: sessionKey,
@@ -292,9 +585,78 @@ export class CodexBackend implements AgentBackend {
     if (!session) return;
 
     try {
+      await session.startingTurn?.catch(() => undefined);
       await this.interruptSession(session);
     } finally {
       await this.cleanupSession(sessionId, session);
+    }
+  }
+
+  async cancelBackgroundWork(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (
+      !session?.client ||
+      !session.threadId ||
+      session.closed ||
+      (!session.backgroundCompletion && session.backgroundTasks.size === 0)
+    ) {
+      return;
+    }
+
+    const { client, threadId } = session;
+    session.cancellingBackgroundWork = true;
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { tasks, errors } = await listBackgroundTasks(client, threadId);
+        if (tasks.size === 0 && errors.length === 0) return;
+        if (attempt === 2) {
+          throw new Error(
+            'Codex could not confirm that all background jobs stopped. Try Stop again.',
+          );
+        }
+
+        const results = await Promise.allSettled(
+          [...tasks.values()].map(async (task) => {
+            if (task.taskType === 'command') {
+              await client.request('thread/backgroundTerminals/terminate', {
+                threadId: task.threadId,
+                processId: task.processId,
+              });
+              return;
+            }
+
+            const result = record(
+              await client.request('thread/read', {
+                threadId: task.threadId,
+                includeTurns: true,
+              }),
+            );
+            const turns = record(result?.thread)?.turns;
+            if (!Array.isArray(turns)) return;
+            const turn = turns
+              .map(record)
+              .find((turn) => turn?.status === 'inProgress');
+            if (typeof turn?.id === 'string') {
+              await client.request('turn/interrupt', {
+                threadId: task.threadId,
+                turnId: turn.id,
+              });
+            }
+          }),
+        );
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            dbg.agent(
+              'Could not stop Codex background work for thread %s: %s',
+              threadId,
+              errorMessage(result.reason),
+            );
+          }
+        }
+        if (attempt === 1) await delay(250);
+      }
+    } finally {
+      session.cancellingBackgroundWork = false;
     }
   }
 
@@ -344,6 +706,7 @@ export class CodexBackend implements AgentBackend {
       } finally {
         await this.resumeCodexElicitation(pending, requestId);
         session.pendingApprovals.delete(requestId);
+        this.scheduleIdleCompletionIfNeeded(session);
       }
       return;
     }
@@ -363,6 +726,7 @@ export class CodexBackend implements AgentBackend {
       await pending.client.respond(pending.rpcId, { decision });
     }
     session.pendingApprovals.delete(requestId);
+    this.scheduleIdleCompletionIfNeeded(session);
   }
 
   async respondToQuestion(
@@ -395,6 +759,7 @@ export class CodexBackend implements AgentBackend {
       } finally {
         await this.resumeCodexElicitation(pending, requestId);
         session.pendingQuestions.delete(requestId);
+        this.scheduleIdleCompletionIfNeeded(session);
       }
       return;
     }
@@ -410,6 +775,7 @@ export class CodexBackend implements AgentBackend {
     );
     await pending.client.respond(pending.rpcId, { answers });
     session.pendingQuestions.delete(requestId);
+    this.scheduleIdleCompletionIfNeeded(session);
   }
 
   async sendUserMessage(
@@ -417,7 +783,33 @@ export class CodexBackend implements AgentBackend {
     parts: PromptPart[],
   ): Promise<boolean> {
     const session = this.sessions.get(sessionId);
-    if (!session?.threadId || !session.turnId || session.closed) return false;
+    if (!session?.threadId || !session.client || session.closed) return false;
+
+    if (session.backgroundCompletion && session.turnId === null) {
+      const send = session.processing.then(async () => {
+        const completion = session.backgroundCompletion;
+        if (session.closed || session.cancellingBackgroundWork || !completion) {
+          return false;
+        }
+
+        await this.startTurn(session, parts);
+        clearTimeout(completion.timer);
+        session.backgroundCompletion = null;
+        session.eventChannel.push({
+          type: 'result-update',
+          result: completion.event.result,
+          turnId: completion.turnId ?? undefined,
+        });
+        return true;
+      });
+      session.processing = send.then(
+        () => undefined,
+        () => undefined,
+      );
+      return send;
+    }
+
+    if (!session.turnId || session.cancellingBackgroundWork) return false;
 
     dbg.agent(
       'Steering Codex turn session=%s thread=%s turn=%s',
@@ -434,6 +826,34 @@ export class CodexBackend implements AgentBackend {
     );
     dbg.agent('Codex turn steer accepted session=%s', sessionId);
     return true;
+  }
+
+  private async startTurn(
+    session: CodexSessionState,
+    parts: PromptPart[],
+  ): Promise<void> {
+    const { client, threadId } = session;
+    if (!client || !threadId) throw new Error('Codex thread is unavailable');
+    const request = client.request('turn/start', {
+      threadId,
+      input: partsToCodexInput(parts),
+      ...session.turnOptions,
+    });
+    session.startingTurn = request;
+    try {
+      const turnId = idFromResult(await request, 'turn');
+      if (turnId === null) {
+        throw new Error('Codex turn/start did not return a turn id');
+      }
+      session.turnId = turnId;
+      if (session.backgroundCompletion) {
+        session.sawTurnActivity = false;
+        session.threadActive = true;
+        session.pendingItemIds.clear();
+      }
+    } finally {
+      session.startingTurn = undefined;
+    }
   }
 
   async setMode(_sessionId: string, _mode: InteractionMode): Promise<void> {}
@@ -478,7 +898,16 @@ export class CodexBackend implements AgentBackend {
     client: Awaited<ReturnType<typeof getOrCreateCodexAppServer>>['client'],
     request: CodexJsonRpcRequest,
   ): Promise<void> {
-    if (session.closed || !requestBelongsToSession(request, session)) return;
+    if (session.closed) return;
+    const ownership = requestOwnership(request, session);
+    if (
+      ownership === 'other' ||
+      (ownership === 'unknown-thread' &&
+        !(await this.isChildThreadRequest(session, client, request)))
+    ) {
+      return;
+    }
+    if (session.closed) return;
 
     const params = record(request.params) ?? {};
     const threadId = stringOrNull(params?.threadId);
@@ -784,6 +1213,7 @@ export class CodexBackend implements AgentBackend {
       return;
     }
     this.clearIdleCompletionTimer(session);
+    updateThreadStatusTracking(session, notification);
 
     let rawMessageId: string;
     try {
@@ -819,14 +1249,35 @@ export class CodexBackend implements AgentBackend {
 
       if (event.type === 'entry') {
         session.eventChannel.push({ ...event, rawMessageId });
+      } else if (event.type === 'complete') {
+        const deferred = session.backgroundCompletion;
+        if (deferred && notification.method !== 'turn/completed') continue;
+        const usage = event.result.usage ?? getCodexTurnUsage(
+          session.normalizationCtx,
+          session.turnId ?? turnIdFromNotification(notification),
+        );
+        const completion = {
+          ...event,
+          result: {
+            ...deferred?.event.result,
+            ...event.result,
+            model: event.result.model ?? session.normalizationCtx.model,
+            ...(usage && { usage }),
+          },
+        };
+        if (deferred) {
+          deferred.event = completion;
+          deferred.turnId ??= turnIdFromNotification(notification);
+        } else {
+          await this.completeWhenBackgroundWorkEnds(
+            session,
+            completion,
+            session.turnId ?? turnIdFromNotification(notification),
+          );
+        }
+        return;
       } else {
         session.eventChannel.push(event as AgentEvent);
-      }
-
-      if (event.type === 'complete') {
-        session.turnId = null;
-        await this.cleanupSession(session.sessionId, session);
-        return;
       }
     }
 
@@ -962,15 +1413,26 @@ export class CodexBackend implements AgentBackend {
   private async cleanupSession(
     sessionId: string,
     session: CodexSessionState,
-    options: { flushRawDeltas?: boolean } = {},
+    options: { flushRawDeltas?: boolean; releaseThread?: boolean } = {},
   ): Promise<void> {
     if (session.closed) return;
     session.closed = true;
+    clearTimeout(session.backgroundCompletion?.timer);
+    if (session.backgroundTasks.size > 0) {
+      session.eventChannel.push({ type: 'background-tasks', tasks: [] });
+    }
+    session.backgroundTasks.clear();
+    session.backgroundCompletion = null;
+    if (options.releaseThread !== false && session.threadId && session.client) {
+      scheduleThreadRelease(session.client, session.threadId);
+    }
     this.clearIdleCompletionTimer(session);
     session.unsubscribe?.();
     session.unsubscribe = null;
     session.unsubscribeRequest?.();
     session.unsubscribeRequest = null;
+    session.unsubscribeError?.();
+    session.unsubscribeError = null;
     await Promise.allSettled(
       [...session.pendingApprovals.values()].map(async (pending) => {
         if (pending.type === 'mcp-tool-call') {
@@ -1019,40 +1481,191 @@ export class CodexBackend implements AgentBackend {
     }
   }
 
+  private async completeWhenBackgroundWorkEnds(
+    session: CodexSessionState,
+    event: Extract<AgentEvent, { type: 'complete' }>,
+    turnId = session.turnId,
+  ): Promise<void> {
+    if (session.closed || session.backgroundCompletion) return;
+    const completion: NonNullable<CodexSessionState['backgroundCompletion']> = {
+      event,
+      turnId,
+    };
+    session.turnId = null;
+    session.backgroundCompletion = completion;
+    await this.checkBackgroundCompletion(session);
+  }
+
+  private async checkBackgroundCompletion(
+    session: CodexSessionState,
+    polling = false,
+  ): Promise<void> {
+    const completion = session.backgroundCompletion;
+    if (session.closed || !completion) return;
+
+    let tasks = session.backgroundTasks;
+    let checkAgain = false;
+    if (session.client && session.threadId) {
+      try {
+        const snapshot = await listBackgroundTasks(
+          session.client,
+          session.threadId,
+        );
+        if (snapshot.errors.length > 0) {
+          tasks = new Map([...session.backgroundTasks, ...snapshot.tasks]);
+          checkAgain = snapshot.errors.some((error) => !isUnsupportedRpc(error));
+          for (const error of snapshot.errors) {
+            dbg.agent(
+              'Could not check Codex background jobs for thread %s: %s',
+              session.threadId,
+              errorMessage(error),
+            );
+          }
+        } else {
+          tasks = snapshot.tasks;
+        }
+        if (tasks.size === 0 && polling) {
+          const result = record(
+            await session.client.request('thread/read', {
+              threadId: session.threadId,
+            }),
+          );
+          checkAgain ||= record(record(result?.thread)?.status)?.type === 'active';
+        }
+      } catch (error) {
+        dbg.agent(
+          'Could not check Codex background jobs for thread %s: %s',
+          session.threadId,
+          errorMessage(error),
+        );
+        checkAgain = !isUnsupportedRpc(error);
+      }
+    }
+    if (session.closed) return;
+
+    if (
+      tasks.size !== session.backgroundTasks.size ||
+      [...tasks.keys()].some((taskId) => !session.backgroundTasks.has(taskId))
+    ) {
+      dbg.agent(
+        'Codex thread %s has %d background jobs after its turn',
+        session.threadId,
+        tasks.size,
+      );
+      session.eventChannel.push({
+        type: 'background-tasks',
+        tasks: [...tasks.values()].map(({ taskId, description, taskType }) => ({
+          taskId,
+          description,
+          taskType,
+        })),
+      });
+    }
+    session.backgroundTasks = tasks;
+
+    if (
+      tasks.size > 0 ||
+      checkAgain ||
+      session.cancellingBackgroundWork ||
+      session.pendingApprovals.size > 0 ||
+      session.pendingQuestions.size > 0
+    ) {
+      completion.timer = setTimeout(() => {
+        session.processing = session.processing
+          .then(() => this.checkBackgroundCompletion(session, true))
+          .catch((error: unknown) => {
+            dbg.agent(
+              'Codex background completion failed: %s',
+              errorMessage(error),
+            );
+          });
+      }, CODEX_BACKGROUND_TASK_POLL_MS);
+      completion.timer.unref?.();
+      return;
+    }
+
+    session.eventChannel.push(completion.event);
+    await this.cleanupSession(session.sessionId, session);
+  }
+
   private scheduleIdleCompletionIfNeeded(session: CodexSessionState): void {
     if (
       session.closed ||
       session.turnId === null ||
       !session.sawTurnActivity ||
       session.pendingItemIds.size > 0 ||
+      session.pendingApprovals.size > 0 ||
       session.pendingQuestions.size > 0 ||
       session.idleCompletionTimer !== null
     ) {
       return;
     }
 
+    const timeoutMs = session.threadActive
+      ? CODEX_ACTIVE_STALL_TIMEOUT_MS
+      : CODEX_IDLE_COMPLETION_TIMEOUT_MS;
     session.idleCompletionTimer = setTimeout(() => {
       session.idleCompletionTimer = null;
       if (
         session.closed ||
         session.turnId === null ||
         session.pendingItemIds.size > 0 ||
+        session.pendingApprovals.size > 0 ||
         session.pendingQuestions.size > 0
       ) {
         return;
       }
 
+      const pendingNotifications = session.processing;
+      const deferToNotifications = () => {
+        if (session.processing === pendingNotifications) return false;
+        void session.processing.then(() =>
+          this.scheduleIdleCompletionIfNeeded(session),
+        );
+        return true;
+      };
+
       void (async () => {
         try {
+          await pendingNotifications;
+          if (
+            session.closed ||
+            session.idleCompletionTimer !== null ||
+            deferToNotifications()
+          ) {
+            return;
+          }
           await this.flushRawDeltaRows(session);
-          if (session.closed || session.turnId === null) return;
+          if (
+            session.closed ||
+            session.turnId === null ||
+            deferToNotifications() ||
+            session.pendingItemIds.size > 0 ||
+            session.pendingApprovals.size > 0 ||
+            session.pendingQuestions.size > 0
+          ) {
+            return;
+          }
 
-          session.turnId = null;
-          session.eventChannel.push({
+          dbg.agent(
+            'Completing Codex turn from idle fallback session=%s turn=%s threadActive=%s timeoutMs=%d',
+            session.sessionId,
+            session.turnId,
+            session.threadActive,
+            timeoutMs,
+          );
+          const usage = getCodexTurnUsage(
+            session.normalizationCtx,
+            session.turnId,
+          );
+          await this.completeWhenBackgroundWorkEnds(session, {
             type: 'complete',
-            result: { isError: false, model: session.normalizationCtx.model },
+            result: {
+              isError: false,
+              model: session.normalizationCtx.model,
+              ...(usage && { usage }),
+            },
           });
-          await this.cleanupSession(session.sessionId, session);
         } catch (error) {
           if (!session.closed) {
             session.eventChannel.push({
@@ -1065,8 +1678,72 @@ export class CodexBackend implements AgentBackend {
           }
         }
       })();
-    }, CODEX_IDLE_COMPLETION_TIMEOUT_MS);
+    }, timeoutMs);
     session.idleCompletionTimer.unref?.();
+  }
+
+  /**
+   * A request from a thread this session has not seen yet may come from a
+   * sub-agent it spawned. Sub-agent requests carry the sub-agent's own thread
+   * and turn ids, so ownership is resolved through Codex's spawn tree.
+   */
+  private isChildThreadRequest(
+    session: CodexSessionState,
+    client: CodexJsonRpcClient,
+    request: CodexJsonRpcRequest,
+  ): Promise<boolean> {
+    const threadId = stringOrNull(record(request.params)?.threadId);
+    const parentThreadId = session.threadId;
+    if (threadId === null || parentThreadId === null) {
+      return Promise.resolve(false);
+    }
+
+    // Memoized per thread: requests from other sessions' threads reach every
+    // session on the pooled app-server, and each must not rescan the spawn
+    // tree every time. A spawn edge never changes, so the answer is final.
+    const cached = session.childThreadLookups.get(threadId);
+    if (cached) return cached;
+
+    const lookup = (async () => {
+      // A freshly spawned sub-agent can ask for approval before Codex lists it
+      // as a descendant, so a miss is retried before being treated as final.
+      for (let attempt = 0; attempt < CODEX_CHILD_LOOKUP_ATTEMPTS; attempt++) {
+        if (attempt > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, CODEX_CHILD_LOOKUP_RETRY_MS),
+          );
+        }
+        if (session.closed) return false;
+        const descendants = await listDescendantThreads(client, parentThreadId);
+        for (const { id } of descendants) {
+          if (typeof id === 'string') session.childThreadIds.add(id);
+        }
+        if (session.childThreadIds.has(threadId)) {
+          dbg.agent(
+            'Codex request=%s method=%s from sub-agent thread=%s routed to session thread=%s',
+            String(request.id),
+            request.method,
+            threadId,
+            parentThreadId,
+          );
+          return true;
+        }
+      }
+      return false;
+    })().catch((error: unknown) => {
+      // Not memoized: a transient failure must not orphan later requests.
+      session.childThreadLookups.delete(threadId);
+      dbg.agent(
+        'Could not resolve Codex child threads for request=%s method=%s thread=%s: %s',
+        String(request.id),
+        request.method,
+        threadId,
+        errorMessage(error),
+      );
+      return false;
+    });
+    session.childThreadLookups.set(threadId, lookup);
+    return lookup;
   }
 
   private clearIdleCompletionTimer(session: CodexSessionState): void {
@@ -1351,17 +2028,36 @@ function notificationMatchesSession(
   return hasScope || !requiresSessionScope(notification.method);
 }
 
-function requestBelongsToSession(
+/**
+ * Server requests are broadcast to every session sharing the pooled
+ * app-server, so each session decides whether it owns a request. Requests from
+ * its own thread must match the current turn; requests from a known sub-agent
+ * thread are owned regardless of turn. Dropping a sub-agent's approval leaves
+ * the sub-agent blocked forever, which keeps it `active` and defers this
+ * session's completion indefinitely (the session looks stuck "running").
+ */
+function requestOwnership(
   request: CodexJsonRpcRequest,
   session: CodexSessionState,
-): boolean {
+): 'owned' | 'other' | 'unknown-thread' {
   const params = record(request.params);
   const threadId = stringOrNull(params?.threadId);
   const turnId = stringOrNull(params?.turnId);
 
-  if (threadId !== null && threadId !== session.threadId) return false;
-  if (turnId !== null && turnId !== session.turnId) return false;
-  return threadId !== null || turnId !== null;
+  if (threadId === null) {
+    return turnId !== null && turnId === session.turnId ? 'owned' : 'other';
+  }
+  if (threadId === session.threadId) {
+    return turnId === null || turnId === session.turnId ? 'owned' : 'other';
+  }
+  if (session.threadId === null) return 'other';
+  if (
+    session.childThreadIds.has(threadId) ||
+    session.normalizationCtx.subagentToolIdsByThreadId.has(threadId)
+  ) {
+    return 'owned';
+  }
+  return 'unknown-thread';
 }
 
 function parseQuestionAnswer(value: string | undefined): string[] {
@@ -1383,6 +2079,7 @@ function requiresSessionScope(method: string): boolean {
   return (
     method.startsWith('item/') ||
     method === 'turn/completed' ||
+    method === 'thread/tokenUsage/updated' ||
     method === 'thread/status/changed'
   );
 }
@@ -1407,6 +2104,17 @@ function trackInFlightMcpTool(
   } else {
     session.inFlightMcpTools.delete(server);
   }
+}
+
+function updateThreadStatusTracking(
+  session: CodexSessionState,
+  notification: CodexJsonRpcNotification,
+): void {
+  if (notification.method !== 'thread/status/changed') return;
+  const status = record(record(notification.params)?.status);
+  const type = stringOrNull(status?.type);
+  if (type === null) return;
+  session.threadActive = type === 'active';
 }
 
 function updateItemTracking(

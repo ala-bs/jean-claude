@@ -36,8 +36,10 @@ export type CodexNormalizationContext = {
   interactionMode?: InteractionMode;
   emittedSessionIds: Set<string>;
   itemEntries: Map<string, NormalizedEntry>;
+  commandOutputChunks: Map<string, string[]>;
   itemText: Map<string, string>;
   model?: string;
+  turnUsage?: { turnId: string; baseline: TokenUsage; total: TokenUsage };
   subagentToolIdsByThreadId: Map<string, string>;
 };
 
@@ -244,6 +246,7 @@ export function createCodexNormalizationContext({
     interactionMode,
     emittedSessionIds: new Set(),
     itemEntries: new Map(),
+    commandOutputChunks: new Map(),
     itemText: new Map(),
     subagentToolIdsByThreadId: new Map(),
   };
@@ -268,6 +271,9 @@ export function normalizeCodexNotification(
       return normalizeCommandOutputDelta(params, ctx);
     case 'item/completed':
       return normalizeItemCompleted(params, ctx);
+    case 'thread/tokenUsage/updated':
+      recordTurnUsage(params, ctx);
+      return [];
     case 'turn/completed':
       return normalizeTurnCompleted(params, ctx);
     default:
@@ -288,17 +294,10 @@ function normalizeCommandOutputDelta(
     return [];
   }
 
-  const previousContent = bashResultContent(existingEntry.result);
-  const entry: ToolUseEntry = {
-    ...existingEntry,
-    result: {
-      content: previousContent + delta,
-      isError: isErrorResult(existingEntry.result),
-    },
-  };
-
-  ctx.itemEntries.set(itemId, entry);
-  return [{ type: 'entry-update', entry }];
+  const chunks = ctx.commandOutputChunks.get(itemId) ?? [];
+  chunks.push(delta);
+  ctx.commandOutputChunks.set(itemId, chunks);
+  return [{ type: 'command-output-delta', entryId: existingEntry.id, delta }];
 }
 
 function normalizeThreadStatusChanged(
@@ -516,6 +515,21 @@ function normalizeItemCompleted(
     const entry = addToolResult(existingEntry, item);
     if (entry === undefined) return [];
 
+    if (entry.name === 'bash') {
+      const chunks = ctx.commandOutputChunks.get(itemId);
+      if (chunks !== undefined) {
+        ctx.commandOutputChunks.delete(itemId);
+        const streamed = chunks.join('');
+        const result = entry.result;
+        if (result && typeof result === 'object' && 'content' in result) {
+          const content = result.content;
+          if (typeof content === 'string' && content.length === 0) {
+            entry.result = { ...result, content: streamed };
+          }
+        }
+      }
+    }
+
     ctx.itemEntries.set(itemId, entry);
     return [{ type: 'entry-update', entry }];
   }
@@ -535,6 +549,68 @@ function normalizeItemCompleted(
   ctx.itemEntries.set(itemId, entryWithParent);
   registerSubagentThreadIds(entryWithParent, item, ctx, params);
   return [{ type: 'entry', entry: entryWithParent }];
+}
+
+function subtractUsage(total: TokenUsage, baseline: TokenUsage): TokenUsage {
+  return {
+    inputTokens: Math.max(0, total.inputTokens - baseline.inputTokens),
+    outputTokens: Math.max(0, total.outputTokens - baseline.outputTokens),
+    cacheReadTokens: Math.max(
+      0,
+      (total.cacheReadTokens ?? 0) - (baseline.cacheReadTokens ?? 0),
+    ),
+    cacheCreationTokens: Math.max(
+      0,
+      (total.cacheCreationTokens ?? 0) - (baseline.cacheCreationTokens ?? 0),
+    ),
+  };
+}
+
+function appServerUsage(value: unknown): TokenUsage | undefined {
+  const snapshot = record(value);
+  const usage = usageFromUnknown(snapshot);
+  if (!usage) return undefined;
+
+  const cacheReadTokens = num(snapshot?.cachedInputTokens) ?? 0;
+  const cacheCreationTokens = num(snapshot?.cacheWriteInputTokens) ?? 0;
+  return {
+    ...usage,
+    inputTokens: Math.max(
+      0,
+      usage.inputTokens - cacheReadTokens - cacheCreationTokens,
+    ),
+    cacheReadTokens,
+    cacheCreationTokens,
+  };
+}
+
+function recordTurnUsage(
+  params: Record<string, unknown>,
+  ctx: CodexNormalizationContext,
+): void {
+  const turnId = str(params.turnId);
+  const tokenUsage = record(params.tokenUsage);
+  const total = appServerUsage(tokenUsage?.total);
+  const last = appServerUsage(tokenUsage?.last);
+  if (!turnId || !total || !last) return;
+
+  // The first update includes the first request plus any earlier turns.
+  if (ctx.turnUsage?.turnId !== turnId) {
+    ctx.turnUsage = { turnId, baseline: subtractUsage(total, last), total };
+  } else {
+    ctx.turnUsage.total = total;
+  }
+}
+
+export function getCodexTurnUsage(
+  ctx: CodexNormalizationContext,
+  turnId: string | null,
+): TokenUsage | undefined {
+  const usage = ctx.turnUsage;
+  if (usage && usage.turnId === turnId) {
+    return subtractUsage(usage.total, usage.baseline);
+  }
+  return undefined;
 }
 
 function normalizeTurnCompleted(
@@ -1306,13 +1382,6 @@ function bashResultContent(result: unknown): string {
 
   const content = str(resultRecord.content);
   return content ?? '';
-}
-
-function isErrorResult(result: unknown): boolean {
-  const resultRecord = record(result);
-  return resultRecord === undefined
-    ? false
-    : isErrorValue(resultRecord.isError);
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

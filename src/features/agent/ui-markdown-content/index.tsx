@@ -21,8 +21,14 @@ import {
 } from '@/common/context/commentable-target';
 import {
   decodeAzureProxyParts,
+  isAbsoluteLocalPath,
+  parseLocalFileLink,
   sanitizeMarkdownUrl,
 } from '@/lib/markdown-urls';
+import { api } from '@/lib/api';
+import { isDefaultAppFile } from '@shared/default-app-extensions';
+import { isImagePath } from '@shared/image-types';
+import { useToastStore } from '@/stores/toasts';
 import {
   type ExtractedMarkdownContent,
   extractImagesFromMarkdown,
@@ -326,6 +332,11 @@ function customUrlTransform(
   node: Readonly<{ tagName: string }>,
   allowBlobImages: boolean,
 ): string {
+  // Local file links are intercepted in the `a` renderer and opened via IPC.
+  if (key === 'href' && parseLocalFileLink(url)) {
+    return url;
+  }
+
   const sanitizedUrl = sanitizeMarkdownUrl(url, {
     allowBlob: allowBlobImages && key === 'src' && node.tagName === 'img',
   });
@@ -334,6 +345,182 @@ function customUrlTransform(
   }
 
   return sanitizedUrl;
+}
+
+function showOpenError(message: string) {
+  useToastStore.getState().addToast({ type: 'error', message });
+}
+
+type LocalFileLinkAction = 'image-modal' | 'default-app' | 'file-preview';
+
+/**
+ * Resolves a relative path against `localPathRoot` (e.g. the task's worktree),
+ * or returns null when it can't be made absolute. Home-relative (`~/…`) and
+ * parent-traversal (`../…`) paths are rejected: they don't live in the root.
+ */
+function toAbsoluteLocalPath({
+  path,
+  localPathRoot,
+}: {
+  path: string;
+  localPathRoot: string | null | undefined;
+}): string | null {
+  if (isAbsoluteLocalPath(path)) return path;
+  if (!localPathRoot || path.startsWith('~')) return null;
+  if (path.split(/[\\/]/).includes('..')) return null;
+  const root = localPathRoot.replace(/[\\/]+$/, '');
+  const joined = `${root}/${path.replace(/^\.[\\/]/, '')}`;
+  // Windows roots get one consistent separator.
+  return /^[a-z]:\\/i.test(localPathRoot) ? joined.replace(/\//g, '\\') : joined;
+}
+
+/**
+ * Decides how a local file link opens, or null to leave it un-intercepted.
+ * Images/media open from here, so they need an absolute path — either written
+ * that way or resolvable via `localPathRoot`. Code files go to the host's file
+ * preview, which resolves relative paths itself.
+ */
+function getLocalFileLinkAction({
+  path,
+  hasFilePreview,
+  localPathRoot,
+}: {
+  path: string;
+  hasFilePreview: boolean;
+  localPathRoot?: string | null;
+}): { action: LocalFileLinkAction; path: string } | null {
+  if (isImagePath(path) || isDefaultAppFile(path)) {
+    const absolutePath = toAbsoluteLocalPath({ path, localPathRoot });
+    if (!absolutePath) return null;
+    return {
+      action: isImagePath(path) ? 'image-modal' : 'default-app',
+      path: absolutePath,
+    };
+  }
+  return hasFilePreview ? { action: 'file-preview', path } : null;
+}
+
+// Lets inline code know it is already inside a link, so it never nests a
+// second interactive element (and a second click action) inside the <a>.
+const InsideLinkContext = React.createContext(false);
+
+// Roots that are real filesystem locations. A bare `/images/logo.png` is far
+// more likely a web route / public asset than a local file.
+const LOCAL_IMAGE_ROOT = /^(?:\/(?:tmp|private|Users|home|var|Volumes|opt|mnt|root)\/|[a-z]:[\\/])/i;
+
+// Relative path with a directory, like `tasks/x/shot.png` or `./shot.png`.
+// A bare `logo.png` or an alias like `@/assets/x.png` is too ambiguous to
+// resolve against the root, so it stays plain code.
+const RELATIVE_PATH = /^(?:\.\/[\w.-][\w.\-/]*|[\w-][\w.-]*\/[\w.\-/]+)$/;
+
+/**
+ * Local image path written as inline code: absolute (`/tmp/x/shot.png`), or
+ * relative (`tasks/x/shot.png`) when `localPathRoot` can resolve it.
+ * Returns the absolute path to open, or null.
+ */
+function getInlineImagePath({
+  text,
+  localPathRoot,
+}: {
+  text: string;
+  localPathRoot: string | null | undefined;
+}): string | null {
+  const path = text.trim();
+  if (!path || /\s/.test(path) || !isImagePath(path)) return null;
+  if (LOCAL_IMAGE_ROOT.test(path)) return path;
+  if (!localPathRoot || !RELATIVE_PATH.test(path)) return null;
+  return toAbsoluteLocalPath({ path, localPathRoot });
+}
+
+/**
+ * Inline code chip that opens the image preview. Stays a selectable <code>
+ * (not a <button>) so the path can still be drag-selected and copied.
+ */
+function InlineImagePathCode({
+  path,
+  label,
+  onImageOpen,
+}: {
+  path: string;
+  label: string;
+  onImageOpen: (image: { src: string; alt: string }) => void;
+}) {
+  const insideLink = React.useContext(InsideLinkContext);
+  const className =
+    'border-line-soft bg-bg-2 text-acc-ink rounded border px-1.5 py-0.5 font-mono text-[11.5px]';
+  if (insideLink) return <code className={className}>{label}</code>;
+
+  const open = () =>
+    openLocalFileLink({ action: 'image-modal', path, onImageOpen });
+
+  return (
+    <code
+      role="button"
+      tabIndex={0}
+      title={`Preview ${path}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        // A drag-selection ending on the chip should copy, not open.
+        if (window.getSelection()?.toString()) return;
+        open();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        open();
+      }}
+      className={`${className} hover:text-ink-0 hover:border-acc-ink cursor-pointer select-text transition-colors`}
+    >
+      {label}
+    </code>
+  );
+}
+
+function openLocalFileLink({
+  action,
+  path,
+  lineStart,
+  lineEnd,
+  onFilePathClick,
+  onImageOpen,
+}: {
+  action: LocalFileLinkAction;
+  path: string;
+  lineStart?: number;
+  lineEnd?: number;
+  onFilePathClick?: (
+    filePath: string,
+    lineStart?: number,
+    lineEnd?: number,
+  ) => void;
+  onImageOpen: (image: { src: string; alt: string }) => void;
+}) {
+  if (action === 'image-modal') {
+    // Served through the local image protocol (no base64 copy in memory).
+    api.fs
+      .getImageUrl(path)
+      .then((src) => {
+        if (src) {
+          onImageOpen({ src, alt: path.split(/[\\/]/).pop() || path });
+        } else {
+          showOpenError(`Image not found: ${path}`);
+        }
+      })
+      .catch(() => showOpenError(`Could not open ${path}`));
+    return;
+  }
+
+  if (action === 'default-app') {
+    // Main process re-checks the allowlist and existence.
+    api.shell.openPath(path).catch((error: unknown) => {
+      showOpenError(
+        error instanceof Error ? error.message : `Could not open ${path}`,
+      );
+    });
+    return;
+  }
+
+  onFilePathClick?.(path, lineStart, lineEnd);
 }
 
 function decodeAzureProxyUrl(src: string): string | null {
@@ -1383,6 +1570,7 @@ export function MarkdownContent({
   truncateToChars,
   extractedContent,
   renderMermaid = false,
+  localPathRoot,
 }: {
   content: string;
   onFilePathClick?: (
@@ -1397,6 +1585,8 @@ export function MarkdownContent({
   truncateToChars?: number;
   extractedContent?: ExtractedMarkdownContent;
   renderMermaid?: boolean;
+  /** Root for resolving relative image paths (e.g. the task worktree). */
+  localPathRoot?: string | null;
 }) {
   const [selectedImage, setSelectedImage] = useState<{
     src: string;
@@ -1504,6 +1694,22 @@ export function MarkdownContent({
                     (typeof children !== 'string' || !children.includes('\n'));
 
                   if (isInline) {
+                    if (typeof children === 'string') {
+                      const imagePath = getInlineImagePath({
+                        text: children,
+                        localPathRoot,
+                      });
+                      if (imagePath) {
+                        return (
+                          <InlineImagePathCode
+                            path={imagePath}
+                            label={children}
+                            onImageOpen={setSelectedImage}
+                          />
+                        );
+                      }
+                    }
+
                     return (
                       <code
                         className="border-line-soft bg-bg-2 text-acc-ink rounded border px-1.5 py-0.5 font-mono text-[11.5px]"
@@ -1536,8 +1742,38 @@ export function MarkdownContent({
                   if (href?.startsWith('azure-devops-mention:')) {
                     return (
                       <span className="text-acc-ink font-medium">
-                        {children}
+                        <InsideLinkContext.Provider value>{children}</InsideLinkContext.Provider>
                       </span>
+                    );
+                  }
+
+                  const localFile = parseLocalFileLink(href);
+                  const localFileAction = localFile
+                    ? getLocalFileLinkAction({
+                        path: localFile.path,
+                        hasFilePreview: !!onFilePathClick,
+                        localPathRoot,
+                      })
+                    : null;
+                  if (localFile && localFileAction) {
+                    return (
+                      <a
+                        href={href}
+                        title={localFile.path}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          openLocalFileLink({
+                            ...localFile,
+                            ...localFileAction,
+                            onFilePathClick,
+                            onImageOpen: setSelectedImage,
+                          });
+                        }}
+                        className="text-acc-ink border-acc-line hover:text-ink-0 hover:border-acc-ink cursor-pointer border-b no-underline transition-colors"
+                      >
+                        <InsideLinkContext.Provider value>{children}</InsideLinkContext.Provider>
+                      </a>
                     );
                   }
 
@@ -1566,7 +1802,7 @@ export function MarkdownContent({
                       rel="noopener noreferrer"
                       className="text-acc-ink border-acc-line hover:text-ink-0 hover:border-acc-ink border-b no-underline transition-colors"
                     >
-                      {children}
+                      <InsideLinkContext.Provider value>{children}</InsideLinkContext.Provider>
                     </a>
                   );
                 },

@@ -90,6 +90,114 @@ describe('CodexBackend', () => {
     });
   });
 
+  it('surfaces approval requests from a spawned sub-agent thread', async () => {
+    const { backend, client, emitRequest } = createBackend();
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method, params) => {
+      if (method === 'thread/list') {
+        return { data: [{ id: 'child-thread', status: { type: 'active' } }] };
+      }
+      return request(method, params);
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Delegate the checks' },
+    ]);
+    const events = session.events[Symbol.asyncIterator]();
+    await events.next();
+    const nextEvent = events.next();
+
+    // Sub-agent requests carry the child's own thread and turn ids.
+    emitRequest({
+      id: 77,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'child-thread',
+        turnId: 'child-turn',
+        itemId: 'item-1',
+        command: 'node check.mjs',
+        cwd: '/tmp/project',
+      },
+    });
+
+    await expect(nextEvent).resolves.toMatchObject({
+      value: {
+        type: 'permission-request',
+        request: { requestId: '77', toolName: 'bash' },
+      },
+    });
+    await backend.respondToPermission(session.sessionId, '77', {
+      behavior: 'allow',
+    });
+    expect(client.respond).toHaveBeenCalledWith(77, { decision: 'accept' });
+  });
+
+  it('routes a sub-agent approval that arrives before Codex lists the child', async () => {
+    vi.useFakeTimers();
+    const { backend, client, emitRequest } = createBackend();
+    let lookups = 0;
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method, params) => {
+      if (method === 'thread/list') {
+        lookups++;
+        return { data: lookups > 1 ? [{ id: 'child-thread' }] : [] };
+      }
+      return request(method, params);
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Delegate' },
+    ]);
+    const events = session.events[Symbol.asyncIterator]();
+    await events.next();
+    const nextEvent = events.next();
+
+    emitRequest({
+      id: 79,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'child-thread',
+        turnId: 'child-turn',
+        itemId: 'item-1',
+        command: 'node check.mjs',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(500);
+
+    await expect(nextEvent).resolves.toMatchObject({
+      value: { type: 'permission-request', request: { requestId: '79' } },
+    });
+    expect(lookups).toBe(2);
+  });
+
+  it('ignores requests from threads it did not spawn and remembers the answer', async () => {
+    vi.useFakeTimers();
+    const { backend, client, emitRequest } = createBackend();
+    await backend.start(createConfig(), [{ type: 'text', text: 'Hello' }]);
+    const foreignRequest = (id: number) =>
+      emitRequest({
+        id,
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId: 'someone-elses-thread',
+          turnId: 'other-turn',
+          itemId: 'item-1',
+          command: 'pnpm test',
+        },
+      });
+    const threadListCalls = () =>
+      client.request.mock.calls.filter(([method]) => method === 'thread/list')
+        .length;
+
+    foreignRequest(78);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(threadListCalls()).toBe(3);
+
+    foreignRequest(80);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(threadListCalls()).toBe(3);
+    expect(client.respond).not.toHaveBeenCalled();
+    expect(client.respondError).not.toHaveBeenCalled();
+  });
+
   it('turns a Codex user-input request into a question event and responds with answer arrays', async () => {
     const { backend, client, emitRequest } = createBackend();
     const session = await backend.start(createConfig(), [
@@ -1528,8 +1636,9 @@ describe('CodexBackend', () => {
     expect(persistRaw).toHaveBeenCalledTimes(1);
   });
 
-  it('unsubscribes after natural completion', async () => {
-    const { backend, emitNotification, unsubscribe } = createBackend();
+  it('releases a completed thread once it is idle and has no background terminal', async () => {
+    vi.useFakeTimers();
+    const { backend, client, emitNotification, unsubscribe } = createBackend();
     const session = await backend.start(
       createConfig({ model: 'gpt-5.3-codex' }),
       [{ type: 'text', text: 'Hello' }],
@@ -1551,12 +1660,35 @@ describe('CodexBackend', () => {
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
     expect(unsubscribe).toHaveBeenCalledOnce();
     await expect(backend.stop(session.sessionId)).resolves.toBeUndefined();
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(client.request).not.toHaveBeenCalledWith(
+      'thread/unsubscribe',
+      expect.anything(),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.request).toHaveBeenCalledWith('thread/unsubscribe', {
+      threadId: 'thread-1',
+    });
   });
 
-  it('completes when Codex reports the thread idle', async () => {
-    const { backend, emitNotification, unsubscribe } = createBackend();
+  it('keeps the session running until its background terminal exits', async () => {
+    vi.useFakeTimers();
+    const { backend, client, emitNotification, unsubscribe } = createBackend();
+    let running = true;
+    let childLookupFailed = false;
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method) => {
+      if (method === 'thread/backgroundTerminals/list' && running) {
+        return { data: [{ processId: 'process-1', command: 'pnpm test' }] };
+      }
+      if (method === 'thread/list' && !childLookupFailed) {
+        childLookupFailed = true;
+        throw new Error('Temporary child lookup failure');
+      }
+      return request(method);
+    });
     const session = await backend.start(createConfig(), [
-      { type: 'text', text: 'Hello' },
+      { type: 'text', text: 'Run the tests' },
     ]);
     const iterator = session.events[Symbol.asyncIterator]();
     await iterator.next();
@@ -1567,11 +1699,287 @@ describe('CodexBackend', () => {
     });
 
     await expect(iterator.next()).resolves.toMatchObject({
-      value: { type: 'complete', result: { isError: false } },
+      value: {
+        type: 'background-tasks',
+        tasks: [{ taskId: 'thread-1:process-1', description: 'pnpm test' }],
+      },
+    });
+    emitNotification({
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1', durationMs: 42 },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(unsubscribe).not.toHaveBeenCalled();
+
+    running = false;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'background-tasks', tasks: [] },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'complete', result: { durationMs: 42 } },
     });
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
-    expect(unsubscribe).toHaveBeenCalledOnce();
   });
+
+  it('starts a follow-up on the same thread while a background terminal is running', async () => {
+    const { backend, client, emitNotification } = createBackend();
+    let starts = 0;
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method) => {
+      if (method === 'turn/start') return { turn: { id: `turn-${++starts}` } };
+      if (method === 'thread/backgroundTerminals/list') {
+        return { data: [{ processId: 'process-1', command: 'pnpm test' }] };
+      }
+      return request(method);
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Start the tests' },
+    ]);
+    const iterator = session.events[Symbol.asyncIterator]();
+    await iterator.next();
+    emitNotification({
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1', durationMs: 42 },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'background-tasks' },
+    });
+
+    await expect(
+      backend.sendUserMessage(session.sessionId, [
+        { type: 'text', text: 'Check the output' },
+      ]),
+    ).resolves.toBe(true);
+
+    expect(client.request).toHaveBeenLastCalledWith(
+      'turn/start',
+      expect.objectContaining({ threadId: 'thread-1' }),
+    );
+    expect(starts).toBe(2);
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: {
+        type: 'result-update',
+        turnId: 'turn-1',
+        result: { durationMs: 42 },
+      },
+    });
+    expect(client.request).not.toHaveBeenCalledWith(
+      'turn/interrupt',
+      expect.anything(),
+    );
+    await backend.stop(session.sessionId);
+  });
+
+  it('terminates tracked terminals and active subagents on explicit background cancellation', async () => {
+    const { backend, client, emitNotification } = createBackend();
+    let terminalRunning = true;
+    let subagentRunning = true;
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method, params) => {
+      if (method === 'thread/list' && subagentRunning) {
+        return { data: [{ id: 'subagent-1', status: { type: 'active' } }] };
+      }
+      if (
+        method === 'thread/backgroundTerminals/list' &&
+        (params as { threadId: string }).threadId === 'thread-1' &&
+        terminalRunning
+      ) {
+        return { data: [{ processId: 'process-1' }] };
+      }
+      if (method === 'thread/read') {
+        return { thread: { turns: [{ id: 'child-turn-1', status: 'inProgress' }] } };
+      }
+      if (method === 'thread/backgroundTerminals/terminate') terminalRunning = false;
+      if (method === 'turn/interrupt') subagentRunning = false;
+      return request(method);
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Start background work' },
+    ]);
+    const iterator = session.events[Symbol.asyncIterator]();
+    await iterator.next();
+    emitNotification({
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1' },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: {
+        type: 'background-tasks',
+        tasks: [{ taskId: 'thread-1:process-1' }, { taskId: 'subagent-1' }],
+      },
+    });
+
+    await backend.cancelBackgroundWork(session.sessionId);
+    expect(client.request).toHaveBeenCalledWith(
+      'thread/backgroundTerminals/terminate',
+      { threadId: 'thread-1', processId: 'process-1' },
+    );
+    expect(client.request).toHaveBeenCalledWith('turn/interrupt', {
+      threadId: 'subagent-1',
+      turnId: 'child-turn-1',
+    });
+    await backend.stop(session.sessionId);
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'background-tasks', tasks: [] },
+    });
+  });
+
+  it('retries an idle release after a transient unsubscribe failure', async () => {
+    vi.useFakeTimers();
+    const { backend, client } = createBackend();
+    let releases = 0;
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method) => {
+      if (method === 'thread/unsubscribe' && ++releases === 1) {
+        throw new Error('Codex request timed out');
+      }
+      return request(method);
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Hello' },
+    ]);
+    await backend.stop(session.sessionId);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(releases).toBe(1);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(releases).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(releases).toBe(2);
+  });
+
+  it('rechecks active threads, background terminals, and subagents before releasing a thread', async () => {
+    vi.useFakeTimers();
+    const { backend, client } = createBackend();
+    let active = true;
+    let hasTerminal = true;
+    let hasActiveSubagent = true;
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async (method) => {
+      if (method === 'thread/read') {
+        return { thread: { status: { type: active ? 'active' : 'idle' } } };
+      }
+      if (method === 'thread/backgroundTerminals/list' && hasTerminal) {
+        return { data: [{ processId: 'process-1' }] };
+      }
+      if (method === 'thread/list' && hasActiveSubagent) {
+        return { data: [{ id: 'subagent-1', status: { type: 'active' } }] };
+      }
+      return request(method);
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Start a dev server' },
+    ]);
+    await backend.stop(session.sessionId);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.request).not.toHaveBeenCalledWith(
+      'thread/backgroundTerminals/list',
+      expect.anything(),
+    );
+    active = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.request).not.toHaveBeenCalledWith(
+      'thread/unsubscribe',
+      expect.anything(),
+    );
+    hasTerminal = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.request).not.toHaveBeenCalledWith(
+      'thread/unsubscribe',
+      expect.anything(),
+    );
+    hasActiveSubagent = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.request).toHaveBeenCalledWith('thread/unsubscribe', {
+      threadId: 'thread-1',
+    });
+  });
+
+  it('cancels a scheduled release when resuming the thread', async () => {
+    vi.useFakeTimers();
+    const { backend, client } = createBackend();
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Hello' },
+    ]);
+    await backend.stop(session.sessionId);
+
+    await backend.start(createConfig({ sessionId: 'thread-1' }), [
+      { type: 'text', text: 'Follow up' },
+    ]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.request).not.toHaveBeenCalledWith(
+      'thread/unsubscribe',
+      expect.anything(),
+    );
+  });
+
+  it.each(['turn/completed', 'thread/status/changed'])(
+    'reports per-turn Codex usage when completing via %s',
+    async (method) => {
+      const { backend, emitNotification, unsubscribe } = createBackend({
+        modelListResult: { data: [{ id: 'gpt-6.2-sol', isDefault: true }] },
+      });
+      const session = await backend.start(createConfig(), [
+        { type: 'text', text: 'Hello' },
+      ]);
+      const iterator = session.events[Symbol.asyncIterator]();
+      await iterator.next();
+
+      for (const [total, last] of [
+        [[140, 110, 0, 7], [40, 30, 0, 2]],
+        [[200, 150, 10, 10], [60, 40, 10, 3]],
+      ]) {
+        const snapshot = ([
+          inputTokens,
+          cachedInputTokens,
+          cacheWriteInputTokens,
+          outputTokens,
+        ]: number[]) => ({
+          inputTokens,
+          cachedInputTokens,
+          cacheWriteInputTokens,
+          outputTokens,
+        });
+        emitNotification({
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId: 'thread-1',
+            turnId: 'turn-1',
+            tokenUsage: { total: snapshot(total), last: snapshot(last) },
+          },
+        });
+      }
+      emitNotification({
+        method,
+        params: {
+          threadId: 'thread-1',
+          ...(method === 'turn/completed'
+            ? { turn: { id: 'turn-1' } }
+            : { status: { type: 'idle' } }),
+        },
+      });
+
+      await expect(iterator.next()).resolves.toMatchObject({
+        value: {
+          type: 'complete',
+          result: {
+            isError: false,
+            model: 'gpt-6.2-sol',
+            usage: {
+              inputTokens: 20,
+              outputTokens: 5,
+              cacheReadTokens: 70,
+              cacheCreationTokens: 10,
+            },
+          },
+        },
+      });
+      await expect(iterator.next()).resolves.toMatchObject({ done: true });
+      expect(unsubscribe).toHaveBeenCalledOnce();
+    },
+  );
 
   it('ignores unscoped thread idle notifications', async () => {
     const { backend, emitNotification } = createBackend();
@@ -1591,7 +1999,76 @@ describe('CodexBackend', () => {
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
   });
 
-  it('completes after idle timeout when all Codex items completed', async () => {
+  it('includes a usage update received while idle completion flushes output', async () => {
+    vi.useFakeTimers();
+    let resolveUsage!: (id: string) => void;
+    const usagePersisted = new Promise<string>((resolve) => {
+      resolveUsage = resolve;
+    });
+    let resolveDelta!: () => void;
+    const deltaFlushed = new Promise<void>((resolve) => {
+      resolveDelta = resolve;
+    });
+    const updateRaw = vi.fn(() => deltaFlushed);
+    const { backend, emitNotification, unsubscribe } = createBackend({
+      updateRaw,
+      persistRaw: async ({ rawData }) =>
+        (rawData as { method?: string }).method === 'thread/tokenUsage/updated'
+          ? usagePersisted
+          : 'raw-id',
+    });
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Hello' },
+    ]);
+    const iterator = session.events[Symbol.asyncIterator]();
+    await iterator.next();
+
+    emitNotification({
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'msg-1', type: 'message', role: 'assistant' },
+      },
+    });
+    await iterator.next();
+    for (const delta of ['Hello', ' world']) {
+      emitNotification({
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'msg-1', delta },
+      });
+      await iterator.next();
+    }
+
+    const complete = iterator.next();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(updateRaw).toHaveBeenCalled();
+    const usage = { inputTokens: 10, outputTokens: 5 };
+    emitNotification({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        tokenUsage: { total: usage, last: usage },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    resolveDelta();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(unsubscribe).not.toHaveBeenCalled();
+
+    resolveUsage('raw-usage');
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await expect(complete).resolves.toMatchObject({
+      value: { type: 'complete', result: { isError: false, usage } },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({ done: true });
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it('does not complete after idle timeout while Codex reports the thread active', async () => {
     vi.useFakeTimers();
     const { backend, emitNotification, unsubscribe } = createBackend();
     const session = await backend.start(createConfig(), [
@@ -1601,14 +2078,69 @@ describe('CodexBackend', () => {
     await iterator.next();
 
     emitNotification({
-      method: 'item/started',
+      method: 'thread/status/changed',
+      params: {
+        threadId: 'thread-1',
+        status: { type: 'active', activeFlags: [] },
+      },
+    });
+    emitNotification({
+      method: 'item/completed',
       params: {
         threadId: 'thread-1',
         turnId: 'turn-1',
-        item: { id: 'cmd-1', type: 'commandExecution', command: 'true' },
+        item: {
+          id: 'user-1',
+          type: 'userMessage',
+          content: [{ type: 'text', text: 'Hello' }],
+        },
       },
     });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(unsubscribe).not.toHaveBeenCalled();
+
+    emitNotification({
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'msg-1', type: 'agentMessage', text: 'Done' },
+      },
+    });
+    emitNotification({
+      method: 'thread/status/changed',
+      params: { threadId: 'thread-1', status: { type: 'idle' } },
+    });
+
+    const types: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const next = await iterator.next();
+      if (next.done) break;
+      types.push(next.value.type);
+      if (next.value.type === 'complete') break;
+    }
+    expect(types.at(-1)).toBe('complete');
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it('still completes once the active thread goes silent for the stall timeout', async () => {
+    vi.useFakeTimers();
+    const { backend, emitNotification, unsubscribe } = createBackend();
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Hello' },
+    ]);
+    const iterator = session.events[Symbol.asyncIterator]();
     await iterator.next();
+
+    emitNotification({
+      method: 'thread/status/changed',
+      params: {
+        threadId: 'thread-1',
+        status: { type: 'active', activeFlags: [] },
+      },
+    });
     emitNotification({
       method: 'item/completed',
       params: {
@@ -1620,10 +2152,39 @@ describe('CodexBackend', () => {
     await iterator.next();
 
     const complete = iterator.next();
-    await vi.advanceTimersByTimeAsync(60_000);
-
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
     await expect(complete).resolves.toMatchObject({
       value: { type: 'complete', result: { isError: false } },
+    });
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it('reports an error when the Codex app-server dies mid-turn', async () => {
+    vi.useFakeTimers();
+    const { backend, emitError, emitNotification, unsubscribe } =
+      createBackend();
+    const session = await backend.start(createConfig(), [
+      { type: 'text', text: 'Hello' },
+    ]);
+    const iterator = session.events[Symbol.asyncIterator]();
+    await iterator.next();
+
+    emitNotification({
+      method: 'thread/status/changed',
+      params: {
+        threadId: 'thread-1',
+        status: { type: 'active', activeFlags: [] },
+      },
+    });
+
+    const next = iterator.next();
+    emitError(new Error('Codex process exited with code 1'));
+    await expect(next).resolves.toMatchObject({
+      value: {
+        type: 'error',
+        error: 'Codex stopped responding: Codex process exited with code 1',
+      },
     });
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
     expect(unsubscribe).toHaveBeenCalledOnce();
@@ -1969,9 +2530,11 @@ function createBackend(
   let requestListener:
     | ((message: { id: number | string; method: string; params?: unknown }) => void)
     | null = null;
+  let errorListener: ((error: Error) => void) | null = null;
   const unsubscribe = vi.fn();
   const unsubscribeRequest = vi.fn();
-  const request = vi.fn(async (method: string) => {
+  const unsubscribeError = vi.fn();
+  const request = vi.fn(async (method: string, _params?: unknown) => {
     if (method === 'thread/start' || method === 'thread/resume') {
       return (
         options.threadResult ?? { thread: { id: 'thread-1' }, id: 'thread-1' }
@@ -1982,6 +2545,12 @@ function createBackend(
     }
     if (method === 'model/list') {
       return options.modelListResult ?? {};
+    }
+    if (method === 'thread/read') {
+      return { thread: { status: { type: 'idle' } } };
+    }
+    if (method === 'thread/backgroundTerminals/list' || method === 'thread/list') {
+      return { data: [] };
     }
     return {};
   });
@@ -1996,6 +2565,10 @@ function createBackend(
     onRequest: vi.fn((listener) => {
       requestListener = listener;
       return unsubscribeRequest;
+    }),
+    onError: vi.fn((listener) => {
+      errorListener = listener;
+      return unsubscribeError;
     }),
   };
   const serverDispose = vi.fn(async () => undefined);
@@ -2029,9 +2602,13 @@ function createBackend(
     }) => {
       requestListener?.(message);
     },
+    emitError: (error: Error) => {
+      errorListener?.(error);
+    },
     persistRaw,
     serverDispose,
     unsubscribe,
+    unsubscribeError,
     unsubscribeRequest,
   };
 }

@@ -228,6 +228,8 @@ const {
     agentMessageRepositoryMock: {
       getMessageCountByStepId: vi.fn(),
       create: vi.fn(),
+      appendCommandOutput: vi.fn(),
+      finalizeCommandOutput: vi.fn(),
       updateEntry: vi.fn(),
       updateToolResult: vi.fn(),
       findByStepId: vi.fn(),
@@ -710,6 +712,10 @@ function setDefaultMocks(): void {
   agentMessageRepositoryMock.getMessageCountByStepId.mockResolvedValue(0);
   rawMessageRepositoryMock.getNextMessageIndexByStepId.mockResolvedValue(0);
   agentMessageRepositoryMock.create.mockResolvedValue({ id: 'message-1' });
+  agentMessageRepositoryMock.appendCommandOutput.mockResolvedValue(undefined);
+  agentMessageRepositoryMock.finalizeCommandOutput.mockImplementation(
+    async ({ entry }) => entry,
+  );
   agentMessageRepositoryMock.updateEntry.mockResolvedValue(undefined);
   agentMessageRepositoryMock.updateToolResult.mockResolvedValue(undefined);
   agentMessageRepositoryMock.findByStepId.mockResolvedValue([]);
@@ -1570,6 +1576,43 @@ describe('agentService provider runtime', () => {
     await agentService.stopAll({ reason: 'shutdown' }).catch(() => {});
   });
 
+  it('batches Codex bash deltas and finalizes output before completion', async () => {
+    taskStepRepositoryMock.findById.mockResolvedValue({
+      ...defaultStep,
+      agentBackend: 'codex',
+    });
+    const bashEntry = {
+      id: 'command-1',
+      date: '2026-11-12T08:30:00.000Z',
+      type: 'tool-use' as const,
+      toolId: 'command-1',
+      name: 'bash' as const,
+      input: { command: 'yarn test' },
+    };
+    providerState.runStartImplementation = async () => createHandle({
+      events: [
+        { type: 'entry', entry: bashEntry, rawMessageId: 'raw-1' },
+        { type: 'command-output-delta', entryId: 'command-1', delta: 'a' },
+        { type: 'command-output-delta', entryId: 'command-1', delta: 'b' },
+        { type: 'entry-update', entry: { ...bashEntry, result: { content: 'abc' } } },
+        completeEvent(),
+      ],
+    });
+
+    await agentService.start('step-1');
+
+    await waitForAssertion(() => {
+      expect(agentMessageRepositoryMock.finalizeCommandOutput).toHaveBeenCalledOnce();
+    });
+    expect(agentMessageRepositoryMock.appendCommandOutput).toHaveBeenCalledWith({
+      entryId: 'command-1', content: 'ab',
+    });
+    expect(agentMessageRepositoryMock.finalizeCommandOutput).toHaveBeenCalledWith({
+      taskId: 'task-1',
+      entry: { ...bashEntry, result: { content: 'abc' } },
+    });
+  });
+
   it('corrects an unread write when task becomes focused while it is pending', async () => {
     const unreadWrite = createDeferred<typeof defaultTask>();
     let windowDestroyed = false;
@@ -2257,6 +2300,35 @@ describe('agentService provider runtime', () => {
     );
   });
 
+  it('records each completed Codex turn before a follow-up separately', async () => {
+    taskStepRepositoryMock.findById.mockResolvedValue({
+      ...defaultStep,
+      agentBackend: 'codex',
+    });
+    const handle = createHandle({
+      events: [
+        { type: 'session-id', sessionId: 'codex-thread-1' },
+        ...['turn-1', 'turn-2'].map((turnId): AgentEvent => ({
+          type: 'result-update',
+          turnId,
+          result: { isError: false, usage: { inputTokens: 42, outputTokens: 0 } },
+        })),
+        completeEvent(),
+      ],
+    });
+    providerState.runStartImplementation = async () => handle;
+    await agentService.start('step-1');
+    await waitForAssertion(() => {
+      for (const turnId of ['turn-1', 'turn-2']) {
+        expect(usageTrackingServiceMock.recordUsage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            sourceId: `agent-result-update:codex-thread-1:${turnId}`,
+          }),
+        );
+      }
+    });
+  });
+
   it('cleans up startup session when prompt resolution fails', async () => {
     stepServiceMock.resolveAndValidate
       .mockRejectedValueOnce(new Error('summary failed'))
@@ -2527,6 +2599,47 @@ describe('agentService provider runtime', () => {
     await startPromise;
   });
 
+  it('keeps queued Codex prompts until an explicit stop has confirmed background cancellation', async () => {
+    taskStepRepositoryMock.findById.mockResolvedValue({
+      ...defaultStep,
+      agentBackend: 'codex',
+    });
+    const { handle } = createBackgroundWorkHandle();
+    const cancelBackgroundWork = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Background jobs still running'))
+      .mockResolvedValueOnce(undefined);
+    handle.cancelBackgroundWork = cancelBackgroundWork;
+    providerState.runStartImplementation = async () => handle;
+    providerState.promptSteeringAccepted = false;
+
+    const started = agentService.start('step-1');
+    await waitForAssertion(() => {
+      expect(agentService.getBackgroundTasks('step-1')).toHaveLength(1);
+    });
+    const prompt = [{ type: 'text', text: 'Follow up' }] as const;
+    const queued = agentService.queuePrompt('step-1', [...prompt]);
+
+    await expect(agentService.beginSendMessage('step-1', [...prompt]))
+      .rejects.toThrow('current run and queued prompts are still active');
+    expect(cancelBackgroundWork).not.toHaveBeenCalled();
+    expect(handle.stop).not.toHaveBeenCalled();
+
+    await expect(agentService.stop('step-1')).rejects.toThrow(
+      'Background jobs still running',
+    );
+    expect(agentService.getQueuedPrompts('step-1')).toMatchObject([
+      { id: queued.promptId },
+    ]);
+    expect(stepServiceMock.interruptStep).not.toHaveBeenCalled();
+    expect(handle.stop).not.toHaveBeenCalled();
+
+    await agentService.stop('step-1');
+    await started;
+    expect(handle.stop).toHaveBeenCalledOnce();
+    expect(agentService.getQueuedPrompts('step-1')).toEqual([]);
+  });
+
   /**
    * Same shape as the background-work handle, but the run never reports any
    * background task. The run is still LIVE and its turn IS finalized, so this
@@ -2648,6 +2761,63 @@ describe('agentService provider runtime', () => {
 
     release();
     await startPromise;
+  });
+
+  it('restartSession kills the live process lingering after a result', async () => {
+    const { handle, release } = createBackgroundWorkHandle();
+    providerState.runStartImplementation = async () => handle;
+
+    const startPromise = agentService.start('step-1');
+    await waitForAssertion(() => {
+      expect(stepServiceMock.completeStep).toHaveBeenCalled();
+    });
+    // The turn is over; only background work keeps the process alive.
+    taskStepRepositoryMock.findById.mockResolvedValue({
+      ...defaultStep,
+      status: 'completed',
+    });
+
+    await expect(agentService.restartSession('step-1')).resolves.toEqual({
+      stoppedLiveProcess: true,
+    });
+
+    expect(handle.stop).toHaveBeenCalled();
+    expect(providerCalls.stops).toContain('provider-run-1');
+    expect(agentService.isRunning('step-1')).toBe(false);
+    // A finished step keeps its terminal status.
+    expect(stepServiceMock.interruptStep).not.toHaveBeenCalled();
+
+    release();
+    await startPromise;
+  });
+
+  it('restartSession interrupts a step that is mid-turn', async () => {
+    const { handle, release } = createBackgroundWorkHandle();
+    providerState.runStartImplementation = async () => handle;
+
+    const startPromise = agentService.start('step-1');
+    await waitForAssertion(() => {
+      expect(providerCalls.runStarts).toHaveLength(1);
+    });
+    taskStepRepositoryMock.findById.mockResolvedValue({
+      ...defaultStep,
+      status: 'running',
+    });
+
+    await expect(agentService.restartSession('step-1')).resolves.toEqual({
+      stoppedLiveProcess: true,
+    });
+    expect(stepServiceMock.interruptStep).toHaveBeenCalledWith('step-1');
+
+    release();
+    await startPromise;
+  });
+
+  it('restartSession is a no-op when no process is live', async () => {
+    await expect(agentService.restartSession('step-1')).resolves.toEqual({
+      stoppedLiveProcess: false,
+    });
+    expect(providerCalls.stops).toHaveLength(0);
   });
 
   it('restarts instead of injecting when the model changed since the run started', async () => {
