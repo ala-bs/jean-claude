@@ -28,6 +28,7 @@ import {
 
 import {
   addWorkItemComment,
+  createPullRequest,
   buildWorkItemBoardColumnPatch,
   buildWorkItemFieldPatch,
   buildIterationPathsCondition,
@@ -55,6 +56,82 @@ import {
   uploadPullRequestAttachment,
   uploadWorkItemAttachment,
 } from './azure-devops-service';
+
+describe('createPullRequest', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    findProviderByIdMock.mockReset();
+  });
+
+  it.each([
+    {
+      workItemUrls: [
+        'https://org.visualstudio.com/boards-project/_workitems/edit/101',
+        'https://dev.azure.com/org/other-board/_workitems/edit/202',
+      ],
+      refs: [{ id: '101' }, { id: '202' }],
+    },
+    {
+      workItemUrls: [
+        'https://dev.azure.com/old-org/boards-project/_workitems/edit/101',
+        'https://dev.azure.com/org/boards-project/_workitems/edit/202',
+      ],
+      refs: [{ id: '202' }],
+    },
+    { workItemUrls: ['', ''], refs: undefined },
+    // Same Azure project for board and repo: a missing URL is not a mismatch.
+    {
+      workItemUrls: null,
+      linkIdsWithoutUrl: true,
+      refs: [{ id: '101' }, { id: '202' }],
+    },
+    {
+      workItemUrls: [
+        'https://dev.azure.com/old-org/boards-project/_workitems/edit/101',
+        '',
+      ],
+      linkIdsWithoutUrl: true,
+      refs: [{ id: '202' }],
+    },
+  ])('links only task work items verified to be in the repository organization ($refs)', async ({
+    workItemUrls,
+    linkIdsWithoutUrl = false,
+    refs,
+  }: {
+    workItemUrls: string[] | null;
+    linkIdsWithoutUrl?: boolean;
+    refs: { id: string }[] | undefined;
+  }) => {
+    findProviderByIdMock.mockResolvedValue({
+      type: 'azure-devops',
+      tokenId: 'token-1',
+      baseUrl: 'https://dev.azure.com/org',
+    });
+    getDecryptedTokenMock.mockResolvedValue('pat');
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ pullRequestId: 42 }, { ok: true }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await createPullRequest({
+      providerId: 'repos-provider',
+      projectId: 'repos-project',
+      repoId: 'repo',
+      sourceBranch: 'feature',
+      targetBranch: 'main',
+      title: 'Link work items',
+      description: 'Work item links from the task',
+      isDraft: true,
+      taskWorkItems: {
+        workItemIds: ['101', '202'],
+        workItemUrls,
+        linkIdsWithoutUrl,
+      },
+    });
+
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).workItemRefs).toEqual(refs);
+  });
+});
 
 describe('getWorkItemById', () => {
   beforeEach(() => {

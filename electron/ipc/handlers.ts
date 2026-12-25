@@ -514,6 +514,7 @@ import { dbg } from '../lib/debug';
 import { deleteProjectRetainingMemory } from '../services/project-deletion-service';
 import { detectProjectLogos } from '../services/project-logo-detection-service';
 import { detectProjects } from '../services/project-detection-service';
+import { boardSharesRepoProject } from '@shared/task-work-item-links';
 import { encodeLocalImageUrl } from '../services/local-image-protocol-service';
 import { ensureAndroidMetroReverse } from '../services/mobile-preview-android-adapter';
 import { eureciaSessionService } from '../services/eurecia-session-service';
@@ -4743,12 +4744,6 @@ export function registerIpcHandlers() {
       // Step 4: Create PR via Azure DevOps
       const targetBranch = task.sourceBranch ?? project.defaultBranch ?? 'main';
 
-      // Only associate work items if they belong to the same project as the repo.
-      // Work items from a different project/org cannot be linked to PRs.
-      const canAssociateWorkItems =
-        project.workItemProviderId === project.repoProviderId &&
-        project.workItemProjectId === project.repoProjectId;
-
       const pr = await createPullRequest({
         providerId: project.repoProviderId,
         projectId: project.repoProjectId,
@@ -4758,9 +4753,11 @@ export function registerIpcHandlers() {
         title,
         description,
         isDraft: params.isDraft,
-        workItemIds: canAssociateWorkItems
-          ? (task.workItemIds ?? undefined)
-          : undefined,
+        taskWorkItems: {
+          workItemIds: task.workItemIds,
+          workItemUrls: task.workItemUrls,
+          linkIdsWithoutUrl: boardSharesRepoProject(project),
+        },
       });
 
       // Step 5: Save PR info to task

@@ -23,6 +23,11 @@ import {
 } from '@/hooks/use-create-pull-request';
 import { AzureMarkdownContent } from '@/features/common/ui-azure-html-content';
 import { descriptionPreviewMarkdown } from '@/lib/description-preview-markdown';
+import {
+  boardSharesRepoProject,
+  getTaskWorkItemIdsForAzurePr,
+} from '@shared/task-work-item-links';
+import { useProvider } from '@/hooks/use-providers';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import { useGeneratePrDescription } from '@/hooks/use-generate-pr-description';
 import { useImagePreviewUrls } from '@/hooks/use-image-preview-urls';
@@ -160,10 +165,22 @@ export function PrCreationForm({
 }) {
   const { data: task } = useTask(taskId);
   const { data: project } = useProject(projectId);
+  const { data: repoProvider } = useProvider(project?.repoProviderId ?? '');
 
   // Derive values from task and project
   const branchName = task?.branchName ?? '';
-  const workItemId = task?.workItemIds?.[0] ?? null;
+  const workItemIds = task?.workItemIds ?? [];
+  const linkableWorkItemIds =
+    task && project && repoProvider
+      ? getTaskWorkItemIdsForAzurePr({
+          task,
+          repoBaseUrl: repoProvider.baseUrl,
+          linkIdsWithoutUrl: boardSharesRepoProject(project),
+        })
+      : [];
+  const skippedWorkItemIds = workItemIds.filter(
+    (id) => !linkableWorkItemIds.includes(id),
+  );
   const targetBranch = task?.sourceBranch ?? project?.defaultBranch ?? 'main';
   const repoProviderId = project?.repoProviderId ?? '';
   const repoProjectId = project?.repoProjectId ?? '';
@@ -398,7 +415,7 @@ export function PrCreationForm({
         });
       }
     },
-    [addToast, isHydrating, stageDescriptionImage, stagedImages.length],
+    [addToast, isHydrating, setVideoFile, stageDescriptionImage, stagedImages.length],
   );
 
   const handleImageSelection = useCallback(
@@ -1135,10 +1152,20 @@ export function PrCreationForm({
             )}
           </div>
 
-          {/* Work item reference */}
-          {workItemId && (
-            <div className="text-ink-3 text-xs">
-              Linked to work item AB#{workItemId}
+          {repoProvider && workItemIds.length > 0 && (
+            <div className="text-ink-3 space-y-1 text-xs">
+              {linkableWorkItemIds.length > 0 && (
+                <p>
+                  Will link {linkableWorkItemIds.map((id) => `AB#${id}`).join(', ')} to this PR
+                </p>
+              )}
+              {skippedWorkItemIds.length > 0 && (
+                <p>
+                  Skipping {skippedWorkItemIds.map((id) => `AB#${id}`).join(', ')}.
+                  Their saved links must point to work items in this
+                  repository’s Azure DevOps organization.
+                </p>
+              )}
             </div>
           )}
 

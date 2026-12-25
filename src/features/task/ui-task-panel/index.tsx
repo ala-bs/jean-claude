@@ -156,6 +156,7 @@ import { formatNumber } from '@/lib/number';
 import { getBranchFromWorktreePath } from '@/lib/worktree';
 import { getContextWindowForModel } from '@/lib/model-context-window';
 import { getPrWorkspaceDeletionDestination } from '@/lib/pr-workspace-navigation';
+import { getTaskWorkItemUrlsById } from '@shared/task-work-item-links';
 import { getWorkItemType } from '@shared/work-item-field-types';
 import { Input } from '@/common/ui/input';
 import { Kbd } from '@/common/ui/kbd';
@@ -1007,7 +1008,7 @@ export function splitHeaderWorkItems(workItemIds: string[]) {
 function TaskHeaderWorkItemChip({
   providerId,
   workItemId,
-  workItemUrl,
+  workItemUrl: savedUrl,
 }: {
   providerId: string | null;
   workItemId: string;
@@ -1018,6 +1019,8 @@ function TaskHeaderWorkItemChip({
     providerId,
     workItemId: Number.isFinite(numericWorkItemId) ? numericWorkItemId : null,
   });
+
+  const workItemUrl = savedUrl || workItem?.url;
 
   return (
     <WorkItemChip
@@ -1047,15 +1050,16 @@ function TaskHeaderWorkItems({
   workItemUrls?: string[] | null;
 }) {
   const { visible, hiddenCount } = splitHeaderWorkItems(workItemIds);
+  const urlsById = getTaskWorkItemUrlsById(workItemUrls);
 
   return (
     <>
-      {visible.map((workItemId, index) => (
+      {visible.map((workItemId) => (
         <TaskHeaderWorkItemChip
           key={workItemId}
           providerId={providerId}
           workItemId={workItemId}
-          workItemUrl={workItemUrls?.[index]}
+          workItemUrl={urlsById.get(workItemId)}
         />
       ))}
       {hiddenCount > 0 && (
@@ -1073,12 +1077,12 @@ function TaskHeaderWorkItems({
           }
         >
           <div className="flex max-w-56 flex-wrap gap-1 p-1.5">
-            {workItemIds.map((workItemId, index) => (
+            {workItemIds.map((workItemId) => (
               <TaskHeaderWorkItemChip
                 key={workItemId}
                 providerId={providerId}
                 workItemId={workItemId}
-                workItemUrl={workItemUrls?.[index]}
+                workItemUrl={urlsById.get(workItemId)}
               />
             ))}
           </div>
@@ -1439,39 +1443,45 @@ export function TaskPanel({ taskId }: { taskId: string }) {
   const stepStartJobIdsRef = useRef<Map<string, string>>(new Map());
   const [showWorkItemsEditor, setShowWorkItemsEditor] = useState(false);
   const [workItemsFilter, setWorkItemsFilter] = useState('');
-  // Buffered selection state for work items modal (applied on submit)
-  const [draftWorkItemIds, setDraftWorkItemIds] = useState<string[]>([]);
-  const [draftWorkItemUrls, setDraftWorkItemUrls] = useState<string[]>([]);
+  const savingWorkItemsRef = useRef(false);
+  const [draftWorkItems, setDraftWorkItems] = useState(
+    () => new Map<string, string>(),
+  );
+  const draftWorkItemIds = useMemo(
+    () => [...draftWorkItems.keys()],
+    [draftWorkItems],
+  );
 
   const openWorkItemsEditor = useCallback(() => {
-    setDraftWorkItemIds(task?.workItemIds ?? []);
-    setDraftWorkItemUrls(task?.workItemUrls ?? []);
+    const urlsById = getTaskWorkItemUrlsById(task?.workItemUrls);
+    setDraftWorkItems(
+      new Map((task?.workItemIds ?? []).map((id) => [id, urlsById.get(id) ?? ''])),
+    );
     setWorkItemsFilter('');
     setShowWorkItemsEditor(true);
   }, [task?.workItemIds, task?.workItemUrls]);
 
   const handleWorkItemToggle = useCallback((workItem: AzureDevOpsWorkItem) => {
-    const wiId = workItem.id.toString();
-    setDraftWorkItemIds((ids) => {
-      if (ids.includes(wiId)) {
-        const idx = ids.indexOf(wiId);
-        setDraftWorkItemUrls((urls) => urls.filter((_, i) => i !== idx));
-        return ids.filter((_, i) => i !== idx);
-      }
-      setDraftWorkItemUrls((urls) => [...urls, workItem.url]);
-      return [...ids, wiId];
+    if (savingWorkItemsRef.current) return;
+    const id = String(workItem.id);
+    setDraftWorkItems((previous) => {
+      const next = new Map(previous);
+      if (next.has(id)) next.delete(id);
+      else next.set(id, workItem.url);
+      return next;
     });
   }, []);
 
   const handleClearWorkItems = useCallback(() => {
-    setDraftWorkItemIds([]);
-    setDraftWorkItemUrls([]);
+    if (savingWorkItemsRef.current) return;
+    setDraftWorkItems(new Map());
   }, []);
 
   // Set by WorkItemWorkspace. Escape pops its details pane stack before the
   // modal closes, which would otherwise discard the buffered selection.
   const workItemEscapeInterceptorRef = useRef<(() => boolean) | null>(null);
   const closeWorkItemsEditor = useCallback(() => {
+    if (savingWorkItemsRef.current) return;
     setShowWorkItemsEditor(false);
   }, []);
   useRegisterKeyboardBindings(
@@ -1496,16 +1506,30 @@ export function TaskPanel({ taskId }: { taskId: string }) {
     [draftWorkItemIds, handleWorkItemToggle, handleClearWorkItems],
   );
 
-  const handleSubmitWorkItems = useCallback(() => {
-    updateTask.mutate({
-      id: taskId,
-      data: {
-        workItemIds: draftWorkItemIds.length > 0 ? draftWorkItemIds : null,
-        workItemUrls: draftWorkItemUrls.length > 0 ? draftWorkItemUrls : null,
-      },
-    });
-    setShowWorkItemsEditor(false);
-  }, [taskId, updateTask, draftWorkItemIds, draftWorkItemUrls]);
+  const handleSubmitWorkItems = useCallback(async () => {
+    if (savingWorkItemsRef.current || updateTask.isPending) return;
+    savingWorkItemsRef.current = true;
+    try {
+      await updateTask.mutateAsync({
+        id: taskId,
+        data: {
+          workItemIds: draftWorkItems.size ? draftWorkItemIds : null,
+          workItemUrls: draftWorkItems.size
+            ? [...draftWorkItems.values()]
+            : null,
+        },
+      });
+      setShowWorkItemsEditor(false);
+    } catch (error) {
+      addToast({
+        type: 'error',
+        message:
+          error instanceof Error ? error.message : 'Failed to save work items',
+      });
+    } finally {
+      savingWorkItemsRef.current = false;
+    }
+  }, [addToast, taskId, updateTask, draftWorkItems, draftWorkItemIds]);
 
   useCommands('work-items-editor', [
     showWorkItemsEditor && {
@@ -2160,7 +2184,11 @@ export function TaskPanel({ taskId }: { taskId: string }) {
               title: `Starting "${step.name}"`,
               taskId,
               projectId: task?.projectId ?? projectId ?? null,
-              details: { stepId: step.id, stepName: step.name },
+              details: {
+                stepId: step.id,
+                stepName: step.name,
+                prompt: data.promptTemplate,
+              },
             });
             stepStartJobIdsRef.current.set(step.id, jobId);
           }
@@ -2213,7 +2241,11 @@ export function TaskPanel({ taskId }: { taskId: string }) {
         title: `Starting "${activeStep.name}"`,
         taskId,
         projectId: task?.projectId ?? projectId ?? null,
-        details: { stepId: activeStep.id, stepName: activeStep.name },
+        details: {
+          stepId: activeStep.id,
+          stepName: activeStep.name,
+          prompt: activeStep.promptTemplate,
+        },
       });
       stepStartJobIdsRef.current.set(activeStepId, jobId);
     }
@@ -2884,6 +2916,7 @@ export function TaskPanel({ taskId }: { taskId: string }) {
                 isOpen={showWorkItemsEditor}
                 onClose={closeWorkItemsEditor}
                 closeOnEscape={false}
+                closeDisabled={updateTask.isPending}
                 title="Linked Work Items"
                 size="xl"
               >
@@ -2901,7 +2934,10 @@ export function TaskPanel({ taskId }: { taskId: string }) {
                   </div>
 
                   {/* Board / list workspace */}
-                  <div className="flex min-h-0 flex-1 flex-col">
+                  <div
+                    className="flex min-h-0 flex-1 flex-col"
+                    inert={updateTask.isPending}
+                  >
                     <WorkItemWorkspace
                       project={project as ConfiguredWorkItemProject}
                       surface="task-panel"
@@ -2919,7 +2955,8 @@ export function TaskPanel({ taskId }: { taskId: string }) {
                     <Button
                       variant="secondary"
                       size="sm"
-                      onClick={() => setShowWorkItemsEditor(false)}
+                      onClick={closeWorkItemsEditor}
+                      disabled={updateTask.isPending}
                     >
                       Cancel
                     </Button>
@@ -2927,6 +2964,7 @@ export function TaskPanel({ taskId }: { taskId: string }) {
                       variant="primary"
                       size="sm"
                       onClick={handleSubmitWorkItems}
+                      loading={updateTask.isPending}
                     >
                       Save
                       <Kbd shortcut="cmd+enter" />
@@ -3413,9 +3451,10 @@ export function TaskPanel({ taskId }: { taskId: string }) {
         {rightPane?.type === 'filePreview' && (
           <FilePreviewPane
             filePath={rightPane.filePath}
-            projectPath={project.path}
+            projectPath={taskRootPath}
             lineStart={rightPane.lineStart}
             lineEnd={rightPane.lineEnd}
+            onOpenFile={openFilePreview}
             onClose={closeRightPane}
           />
         )}
